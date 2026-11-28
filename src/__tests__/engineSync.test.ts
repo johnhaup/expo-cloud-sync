@@ -88,6 +88,7 @@ const remoteNote = (id: string, body: string, updatedAt: number, sys = `sys-${id
   sys,
 });
 
+const saved = (table: string, id: string, updatedAt: number) => ({ table, id, result: "saved" as const, sys: `s-${id}`, updatedAt });
 const handedKeys = (fake: Fake) => fake.handed.map((record) => `${record.table}/${record.id}@${record.updatedAt}${record.sys ? `#${record.sys}` : ""}`);
 const sysOf = (device: Device, id: string) =>
   device.db.getFirstAsync<{ sys: string }>("SELECT sys FROM _sync_rows WHERE table_name = 'notes' AND row_id = ?", id).then((row) => row?.sys);
@@ -97,7 +98,7 @@ describe("CKSyncEngine driver", () => {
     const { fake, sync } = await setup();
     expect(fake.starts).toEqual([{ state: null, pending: [expect.objectContaining({ table: "folders", id: "f1", updatedAt: 1 })] }]);
     expect(fake.syncs).toBeGreaterThan(0);
-    expect(sync.getStatus()).toMatchObject({ state: "idle", pending: 1 });
+    expect(sync.getStatus()).toMatchObject({ state: "syncing", pending: 1 });
   });
 
   test("the engine's state is persisted and handed back on the next start", async () => {
@@ -162,7 +163,7 @@ describe("CKSyncEngine driver", () => {
     expect(await dirty(device.db)).toEqual(["notes/n2"]);
     expect(await sysOf(device, "n1")).toBe("s-n1");
     expect(handedKeys(fake)).toEqual(["notes/n2@20#s-n2"]);
-    expect(sync.getStatus()).toMatchObject({ state: "idle", pending: 1 });
+    expect(sync.getStatus()).toMatchObject({ state: "syncing", pending: 1 });
   });
 
   test("serverRecordChanged: the newer server record is applied, an older one is overwritten", async () => {
@@ -208,7 +209,7 @@ describe("CKSyncEngine driver", () => {
 
     setState("active");
     await sync.syncNow();
-    expect(sync.getStatus().state).toBe("idle");
+    expect(sync.getStatus().state).toBe("syncing");
     expect(handedKeys(fake)).toEqual(["folders/f1@1", "notes/n1@10"]);
   });
 
@@ -227,7 +228,7 @@ describe("CKSyncEngine driver", () => {
       state: null,
       pending: [expect.objectContaining({ id: "f1" }), expect.objectContaining({ id: "n1" })],
     });
-    expect(sync.getStatus().state).toBe("idle");
+    expect(sync.getStatus().state).toBe("syncing");
   });
 
   test("iCloud sign-out keeps the data and shows signedOut; signing back in resumes", async () => {
@@ -241,7 +242,7 @@ describe("CKSyncEngine driver", () => {
 
     fake.account = { state: "available", id: "icloud-1" };
     await sync.syncNow();
-    expect(sync.getStatus().state).toBe("idle");
+    expect(sync.getStatus().state).toBe("syncing");
     expect(fake.running).toBe(true);
   });
 
@@ -287,10 +288,55 @@ describe("CKSyncEngine driver", () => {
     const { device, sync } = await setup();
     const states: string[] = [];
     sync.subscribe((status) => states.push(status.state));
-    await play(sync, { type: "willSync" }, { type: "didSync" });
+    await play(sync, { type: "willSync" }, { type: "sent", results: [saved("folders", "f1", 1)] }, { type: "didSync", pending: 0 });
     expect(states).toContain("syncing");
     expect(sync.getStatus()).toMatchObject({ state: "idle", lastSyncedAt: 1_000 });
     expect(await getMeta(device.db, "last_synced_at")).toBe("1000");
+  });
+
+  test("not synced while the engine still has changes to send (gym-notebook-133)", async () => {
+    const { device, sync } = await setup();
+    await play(sync, { type: "willSync" }, { type: "sent", results: [saved("folders", "f1", 1)] }, { type: "didSync", pending: 1519 });
+    expect(sync.getStatus().state).toBe("syncing");
+    expect(await getMeta(device.db, "last_synced_at")).toBeNull();
+    await play(sync, { type: "didSync", fetched: true, pending: 3 });
+    expect(await getMeta(device.db, "last_synced_at")).toBeNull();
+    await play(sync, { type: "didSync", pending: 0 });
+    expect(sync.getStatus()).toMatchObject({ state: "idle", lastSyncedAt: 1_000 });
+  });
+
+  test("not synced while a row handed over has not come back, such as a conflict's winner sent again", async () => {
+    const { device, fake, sync } = await setup();
+    await addNote(device.db, "win", "mine at 50", 50);
+    await sync.syncNow();
+    fake.handed.length = 0;
+    await play(
+      sync,
+      { type: "willSync" },
+      { type: "sent", results: [saved("folders", "f1", 1), { table: "notes", id: "win", result: "conflict", server: remoteNote("win", "server at 40", 40, "srv-win") }] },
+      { type: "didSync", pending: 0 },
+    );
+    expect(handedKeys(fake)).toEqual(["notes/win@50#srv-win"]);
+    expect(sync.getStatus().state).toBe("syncing");
+    expect(await getMeta(device.db, "last_synced_at")).toBeNull();
+    await play(sync, { type: "sent", results: [saved("notes", "win", 50)] }, { type: "didSync", pending: 0 });
+    expect(sync.getStatus()).toMatchObject({ state: "idle", pending: 0, lastSyncedAt: 1_000 });
+  });
+
+  test("a sent batch that cannot be settled is handed over again", async () => {
+    const { device, fake, sync } = await setup();
+    await addNote(device.db, "n1", "one", 10);
+    await sync.syncNow();
+    fake.handed.length = 0;
+    // The settle fails (SQLITE_BUSY at BEGIN before the busy timeout): the rows stay dirty and go out again.
+    const real = device.db.withExclusiveTransactionAsync;
+    device.db.withExclusiveTransactionAsync = async () => {
+      throw new Error("database is locked");
+    };
+    await play(sync, { type: "sent", results: [saved("folders", "f1", 1), saved("notes", "n1", 10)] });
+    device.db.withExclusiveTransactionAsync = real;
+    await sync.syncNow();
+    expect(handedKeys(fake)).toEqual(["folders/f1@1", "notes/n1@10"]);
   });
 
   test("turning sync off stops the engine", async () => {
@@ -314,7 +360,7 @@ describe("CKSyncEngine driver", () => {
 
     await sync.setEnabled(true);
     expect(fake.starts.at(-1)).toEqual({ state: null, pending: [expect.objectContaining({ id: "f1" })] });
-    expect(sync.getStatus().state).toBe("idle");
+    expect(sync.getStatus().state).toBe("syncing");
   });
 
   test("after turning sync off, another iCloud account still asks before merging", async () => {

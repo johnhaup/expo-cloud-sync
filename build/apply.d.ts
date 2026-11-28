@@ -25,6 +25,8 @@ export declare function accountGate(db: SQLiteDatabase, account: Account): Promi
  */
 export declare function holdForNewerSchema(ctx: Context, records: SyncRecord[]): Promise<boolean>;
 /** Runs `task` in an exclusive transaction with the triggers silenced and foreign keys checked at commit. */
+/** How long a merge waits for the app's write lock before giving up. */
+export declare const BUSY_TIMEOUT_MS = 5000;
 export declare function applying(db: SQLiteDatabase, task: (txn: SQLiteDatabase) => Promise<void>): Promise<void>;
 /** The first download finished: from now on the newer row wins, as everywhere else. */
 export declare const endFresh: (db: SQLiteDatabase) => Promise<import("expo-sqlite").SQLiteRunResult>;

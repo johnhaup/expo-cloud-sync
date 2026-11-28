@@ -35,7 +35,11 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
     };
     const emit = async (state, error) => {
         const lastSyncedAt = await getMeta(db, "last_synced_at");
-        status = { state, pending: await countPending(db), lastSyncedAt: lastSyncedAt ? Number(lastSyncedAt) : undefined, error };
+        const pending = await countPending(db);
+        // Not idle while rows wait to go up: "Last synced" would read as if they had.
+        if (state === "idle" && pending > 0)
+            state = "syncing";
+        status = { state, pending, lastSyncedAt: lastSyncedAt ? Number(lastSyncedAt) : undefined, error };
         listeners.forEach((listener) => listener(status));
     };
     const fail = (error) => emit("error", error instanceof Error ? error.message : String(error));
@@ -110,9 +114,11 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
                 return;
             case "sent": {
                 let stop;
+                // Forgotten before the transaction: if it fails, the next flush hands these rows over again.
+                for (const result of event.results)
+                    enqueued.delete(keyOf(result));
                 await applying(db, async (txn) => {
                     for (const result of event.results) {
-                        enqueued.delete(keyOf(result));
                         if (result.result === "saved")
                             await settleSaved(context, txn, result);
                         else if (result.result === "conflict")
@@ -157,6 +163,9 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
                 if (event.fetched)
                     await endFresh(db);
                 if (status.state === "idle" || status.state === "syncing" || status.state === "error") {
+                    // Synced only once the engine has nothing left to send and every row handed over came back.
+                    if (event.pending || enqueued.size || (await countPending(db)))
+                        return emit("syncing");
                     await setMeta(db, "last_synced_at", String((env.now ?? Date.now)()));
                     await emit("idle");
                 }
