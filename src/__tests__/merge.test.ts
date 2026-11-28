@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
+import { applying, BUSY_TIMEOUT_MS } from "../apply";
 import { getMeta } from "../install";
 import { decide, payloadOf } from "../merge";
 import { createMemoryCloud } from "../testing/memoryTransport";
@@ -43,6 +44,15 @@ describe("decide", () => {
 });
 
 describe("applying records", () => {
+  test("the merge connection waits for the app's writes instead of failing with SQLITE_BUSY (gym-notebook-133)", async () => {
+    const device = await openDevice("device-a");
+    let timeout: unknown;
+    await applying(device.db, async (txn) => {
+      timeout = (await txn.getFirstAsync<{ timeout: number }>("PRAGMA busy_timeout"))?.timeout;
+    });
+    expect(timeout).toBe(BUSY_TIMEOUT_MS);
+  });
+
   test("rule 2: a kept local row is pushed even if it was not dirty", async () => {
     const device = await openDevice();
     await addFolder(device.db, "f1", "mine", 50);
