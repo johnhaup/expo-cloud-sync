@@ -93,6 +93,13 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
   private var sending = false
   /// A send pass saved or settled something: if changes are still pending when it ends, send again.
   private var progressed = false
+  /// The longest "retry after" CloudKit gave in this send pass (Service Unavailable, Request Rate Limited).
+  private var retryAfter: TimeInterval?
+  /// Passes in a row that ended with changes pending and nothing sent: the backoff before the next one.
+  private var failedPasses = 0
+  /// A send scheduled for later is waiting; bumping `retryGeneration` calls it off.
+  private var retryWaiting = false
+  private var retryGeneration = 0
 
   init(database: CKDatabase, emit: @escaping @Sendable ([String: Any]) -> Void) {
     self.database = database
@@ -118,15 +125,28 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
     guard let engine = currentEngine() else { return }
     engine.state.add(pendingRecordZoneChanges: rows.map { .saveRecord(RecordCoding.recordID(table: $0.table, id: $0.id)) })
     // After a send pass that ended on failed records the engine can leave new pending changes alone until the
-    // next foreground (it logs `scheduleSync: 0` and sends nothing), so ask for a send unless one is running.
-    // A running pass picks these up itself.
-    if !lock.withLock({ sending }) { sendAgain(engine) }
+    // next foreground (it logs `scheduleSync: 0` and sends nothing), so ask for a send unless one is running
+    // (it picks these up itself) or one is already waiting out CloudKit's retry-after.
+    if !lock.withLock({ sending || retryWaiting }) { sendAgain(engine, after: 0) }
   }
 
-  /// Outside the delegate call: the engine runs one sync at a time and would wait on its own event.
-  private func sendAgain(_ engine: CKSyncEngine) {
+  /// Sends the pending changes, now or after `delay`. Never awaited inside a delegate call: the engine runs one
+  /// sync at a time and would wait on its own event. A later call replaces a send still waiting.
+  private func sendAgain(_ engine: CKSyncEngine, after delay: TimeInterval) {
+    let generation = lock.withLock {
+      retryGeneration += 1
+      retryWaiting = delay > 0
+      return retryGeneration
+    }
     Task.detached { [weak self] in
-      guard let self, self.currentEngine() === engine else { return }
+      if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+      guard let self else { return }
+      let current = self.lock.withLock {
+        guard self.retryGeneration == generation else { return false }
+        self.retryWaiting = false
+        return self.engine === engine
+      }
+      guard current else { return }
       try? await engine.sendChanges()
     }
   }
@@ -143,6 +163,9 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
       self.engine = nil
       outgoing = [:]
       sending = false
+      retryWaiting = false
+      retryGeneration += 1
+      failedPasses = 0
       return engine
     }
     await engine?.cancelOperations()
@@ -251,6 +274,7 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
       lock.withLock {
         sending = true
         progressed = false
+        retryAfter = nil
       }
       emit(["type": "willSync"])
 
@@ -259,14 +283,25 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
       emit(["type": "didSync", "fetched": true, "pending": syncEngine.state.pendingRecordZoneChanges.count])
 
     case .didSendChanges:
-      // A batch with failed records (Server Record Changed, a retryable error) ends the engine's pass with the
-      // rest still pending and nothing scheduled: send again while the passes get somewhere.
+      // A batch with failed records (Server Record Changed, a throttle) ends the engine's pass with the rest still
+      // pending, and the engine may schedule nothing until the next foreground. So the host keeps sending: at once
+      // after a pass that got somewhere, after CloudKit's retry-after when it gave one, else after a backoff.
       let pending = syncEngine.state.pendingRecordZoneChanges.count
-      let again = lock.withLock {
+      let delay: TimeInterval? = lock.withLock {
         sending = false
-        return progressed && pending > 0
+        guard pending > 0 else {
+          failedPasses = 0
+          return nil
+        }
+        if let retryAfter { return retryAfter }
+        if progressed {
+          failedPasses = 0
+          return 0
+        }
+        failedPasses += 1
+        return min(300, 5 * pow(2, Double(failedPasses - 1)))
       }
-      if again { sendAgain(syncEngine) }
+      if let delay { sendAgain(syncEngine, after: delay) }
       emit(["type": "didSync", "pending": pending])
 
     default:
@@ -279,6 +314,7 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
     var again: [CKSyncEngine.PendingRecordZoneChange] = []
     var zoneMissing = false
     var tooBig = false
+    var retry: TimeInterval?
 
     for saved in sent.savedRecords {
       guard let record = RecordCoding.syncRecord(saved), let updatedAt = (saved["u"] as? NSNumber)?.int64Value else { continue }
@@ -320,7 +356,8 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
         again.append(.saveRecord(recordID))
       case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable, .requestRateLimited,
         .notAuthenticated, .operationCancelled, .batchRequestFailed:
-        // The engine retries these itself; pending again in case it dropped them.
+        // Pending again; `didSendChanges` schedules the next send, after CloudKit's retry-after if it gave one.
+        if let seconds = error.retryAfterSeconds { retry = max(retry ?? 0, seconds) }
         again.append(.saveRecord(recordID))
       default:
         drop(recordID)
@@ -328,6 +365,9 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
       }
     }
 
+    if let retry {
+      lock.withLock { retryAfter = max(retryAfter ?? 0, retry) }
+    }
     if tooBig {
       // The request was too big for CloudKit: smaller batches from now on, and another pass to send them.
       lock.withLock {
