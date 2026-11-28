@@ -35,7 +35,11 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
     };
     const emit = async (state, error) => {
         const lastSyncedAt = await getMeta(db, "last_synced_at");
-        status = { state, pending: await countPending(db), lastSyncedAt: lastSyncedAt ? Number(lastSyncedAt) : undefined, error };
+        const pending = await countPending(db);
+        // Not idle while rows wait to go up: "Last synced" would read as if they had.
+        if (state === "idle" && pending > 0)
+            state = "syncing";
+        status = { state, pending, lastSyncedAt: lastSyncedAt ? Number(lastSyncedAt) : undefined, error };
         listeners.forEach((listener) => listener(status));
     };
     const fail = (error) => emit("error", error instanceof Error ? error.message : String(error));
@@ -160,7 +164,7 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
                     await endFresh(db);
                 if (status.state === "idle" || status.state === "syncing" || status.state === "error") {
                     // Synced only once the engine has nothing left to send and every row handed over came back.
-                    if (event.pending || enqueued.size)
+                    if (event.pending || enqueued.size || (await countPending(db)))
                         return emit("syncing");
                     await setMeta(db, "last_synced_at", String((env.now ?? Date.now)()));
                     await emit("idle");
