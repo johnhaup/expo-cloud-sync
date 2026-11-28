@@ -32,5 +32,7 @@ bun run check        # all of the above
   import `react-native` or the native module, so they run under `bun test`. Platform wiring lives in `src/create.ts`.
 - iOS runs CKSyncEngine (`src/engineSync.ts` + `ios/CloudSyncEngine.swift`), Android the pull/push cycle
   (`src/cycle.ts`); both merge through `src/apply.ts`. Apps target iOS 17.0 (`ios.deploymentTarget`).
+- A first sync with more than 2,000 rows pending uploads them on iOS outside CKSyncEngine, 4 operations at once
+  (`runBulk`), settled through the same `sent` event; leftovers go back to the engine.
 - Every change to the merge rules, triggers or cycle gets a test in `src/__tests__/`.
 - Synced tables: `id`, `updated_at` (ms), `deleted_at` tombstone; app migrations on them are additive only.
