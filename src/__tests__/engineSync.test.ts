@@ -323,6 +323,20 @@ describe("CKSyncEngine driver", () => {
     expect(sync.getStatus()).toMatchObject({ state: "idle", pending: 0, lastSyncedAt: 1_000 });
   });
 
+  test("parallel first upload: batches settle out of order, synced only after the last one (gym-notebook-139)", async () => {
+    const { device, fake, sync } = await setup();
+    for (const id of ["a", "b", "c"]) await addNote(device.db, id, id, 10);
+    await sync.syncNow();
+    fake.handed.length = 0;
+    // The engine's own pass (the zone) ends with nothing pending while the host still uploads rows.
+    await play(sync, { type: "sent", results: [saved("notes", "c", 10)] }, { type: "sent", results: [saved("folders", "f1", 1), saved("notes", "a", 10)] }, { type: "didSync", pending: 0 });
+    expect(sync.getStatus().state).toBe("syncing");
+    expect(await getMeta(device.db, "last_synced_at")).toBeNull();
+    await play(sync, { type: "sent", results: [saved("notes", "b", 10)] }, { type: "didSync", pending: 0 });
+    expect(sync.getStatus()).toMatchObject({ state: "idle", pending: 0, lastSyncedAt: 1_000 });
+    expect(fake.handed).toHaveLength(0);
+  });
+
   test("a sent batch that cannot be settled is handed over again", async () => {
     const { device, fake, sync } = await setup();
     await addNote(device.db, "n1", "one", 10);
