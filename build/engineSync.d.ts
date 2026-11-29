@@ -7,7 +7,8 @@ import type { CloudSync, SyncConfig, SyncEngine } from "./types";
  * serialized state lives in `_sync_meta.cursor`, so everything that clears the cursor (restore detection,
  * a first sync, sign out) also makes the next engine start from scratch.
  *
- * Every event and every operation runs on one queue, in order: a state update is persisted only after the
- * records fetched before it were applied.
+ * Every event and every database operation runs on one queue, in order: a state update is persisted only after
+ * the records fetched before it were applied. The native sync call is awaited outside the queue: it returns only
+ * when a whole fetch has ended (minutes on a reinstall), and the events it produces must be handled meanwhile.
  */
 export declare function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, engine: SyncEngine, env?: SyncEnvironment): CloudSync;
