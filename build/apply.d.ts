@@ -31,7 +31,8 @@ export declare function applying(db: SQLiteDatabase, task: (txn: SQLiteDatabase)
 /** The first download finished: from now on the newer row wins, as everywhere else. */
 export declare const endFresh: (db: SQLiteDatabase) => Promise<import("expo-sqlite").SQLiteRunResult>;
 /** Merges fetched records (parents first) inside an `applying` transaction. */
-export declare function mergeRecords(ctx: Context, txn: SQLiteDatabase, records: SyncRecord[]): Promise<void>;
+/** Returns how many local rows won, now dirty for the cloud. */
+export declare function mergeRecords(ctx: Context, txn: SQLiteDatabase, records: SyncRecord[]): Promise<number>;
 /** A save went through: keep its change tag; the row stops being dirty unless it was edited again while in flight. */
 export declare function settleSaved(ctx: Context, txn: SQLiteDatabase, saved: {
     table: string;
