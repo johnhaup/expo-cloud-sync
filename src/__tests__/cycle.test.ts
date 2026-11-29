@@ -295,6 +295,45 @@ describe("CloudSync", () => {
     expect(changes).toEqual([["notes"]]);
   });
 
+  test("cycles that stop at a gate never report syncing: never signed in, signed out, off (knit-wit#68)", async () => {
+    // Never signed in: the account check finds no account.
+    const never = await openDevice("device-n");
+    let toState: (state: string) => void = () => undefined;
+    const syncN = createCloudSyncWith(never.db, CONFIG, memoryTransport(createMemoryCloud({ state: "none" })), {
+      appState: { current: () => "active", listen: (listener) => ((toState = listener), () => undefined) },
+    });
+    const heard: string[] = [];
+    syncN.subscribe((status) => heard.push(status.state));
+    syncN.start();
+    await syncN.syncNow();
+    toState("background");
+    await syncN.syncNow();
+    toState("active");
+    await syncN.syncNow();
+    syncN.stop();
+    expect(heard.length).toBeGreaterThan(0);
+    expect(heard.every((state) => state === "signedOut")).toBe(true);
+
+    // Signed out on this device (the `signed_out` flag), and sync off.
+    const { cloud, a } = await twoDevices();
+    const syncA = create(a, cloud);
+    await syncA.signOut({ deleteCloudCopy: false });
+    const states: string[] = [];
+    syncA.subscribe((status) => states.push(status.state));
+    await syncA.syncNow();
+    expect(states).toEqual(["signedOut"]);
+    await syncA.signIn();
+    await syncA.setEnabled(false);
+    states.length = 0;
+    await syncA.syncNow();
+    expect(states).toEqual(["off"]);
+    // Signed in and on, a real cycle still reports syncing first.
+    await syncA.setEnabled(true);
+    states.length = 0;
+    await syncA.syncNow();
+    expect(states).toEqual(["syncing", "idle"]);
+  });
+
   test("a local write is noticed and synced without the app calling anything", async () => {
     const { cloud, a } = await twoDevices();
     const syncA = create(a, cloud);
