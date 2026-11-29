@@ -46,8 +46,13 @@ export function createCloudSyncWith(
 
   const cycle = async (): Promise<SyncStatus> => {
     if (!transport) return status;
-    emit({ ...status, state: "syncing", error: undefined });
-    const result = await runCycle(db, config, transport, { pushPaused, now: env.now });
+    // `syncing` only once the cycle gets past its gates: the foreground, background and timer cycles that run while
+    // off or signed out end where they began, and reporting `syncing` first flashed the signed-in UI (knit-wit#68).
+    const result = await runCycle(db, config, transport, {
+      pushPaused,
+      now: env.now,
+      onSyncing: () => emit({ ...status, state: "syncing", error: undefined }),
+    });
     if (result.state === "quotaExceeded") pushPaused = true;
     if (result.retry) {
       const wait = result.retryAfterMs ?? retryMs;
