@@ -258,6 +258,24 @@ describe("CKSyncEngine driver", () => {
     expect(fake.running).toBe(true);
   });
 
+  test("an account check that fails shows unavailable, not an error; a later readable account starts sync", async () => {
+    const device = await openDevice("device-a");
+    await addFolder(device.db, "f1", "inbox", 1);
+    const fake = fakeEngine();
+    const readable = fake.engine.account;
+    fake.engine.account = () => Promise.reject(new Error("CKErrorDomain 'Missing entitlement'"));
+    const { sync } = await startSync(device, fake);
+    expect(sync.getStatus().state).toBe("unavailable");
+    expect(sync.getStatus().error).toBeUndefined();
+    expect(fake.running).toBe(false);
+    expect(fake.starts).toEqual([]);
+
+    fake.engine.account = readable;
+    await sync.syncNow();
+    expect(sync.getStatus().state).toBe("syncing");
+    expect(fake.running).toBe(true);
+  });
+
   test("zone deleted: forget the change tags and the state, send every row again", async () => {
     const { device, fake, sync } = await setup();
     await addNote(device.db, "n1", "hello", 10);
