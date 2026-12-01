@@ -66,7 +66,10 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
     };
     /** Starts the engine when sync may run; otherwise stops it and shows why. Returns whether it runs. */
     const boot = async () => {
-        const blocked = (await gate(db, config)) ?? (await accountGate(db, await engine.account()));
+        // An account that cannot be read (no CloudKit entitlement or container in this build, CloudKit refusing the
+        // check) is iCloud being unavailable here, not a sync error: no retry, no cloud copy to delete.
+        const blocked = (await gate(db, config)) ??
+            (await engine.account().then((account) => accountGate(db, account), () => "unavailable"));
         if (blocked) {
             await stopEngine();
             await emit(blocked);
