@@ -12,6 +12,8 @@ import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.ClearTokenRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.auth.api.identity.RevokeAccessRequest
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
 import expo.modules.kotlin.activityresult.AppContextActivityResultContract
@@ -62,8 +64,14 @@ class CloudSyncModule : Module() {
       if (!interactive || pendingIntent == null) return@Coroutine null
       consentContract.pendingIntent = pendingIntent
       val outcome = consent.launch(ConsentInput())
-      if (outcome.resultCode != Activity.RESULT_OK || outcome.data == null) return@Coroutine null
-      client.getAuthorizationResultFromIntent(outcome.data).accessToken
+      // Play services also finishes the consent activity with RESULT_CANCELED when Google refuses (for example
+      // UNREGISTERED_ON_API_CONSOLE), with the error in `data`. Only no data or a CANCELED status is the user's cancel.
+      val data = outcome.data ?: return@Coroutine null
+      try {
+        client.getAuthorizationResultFromIntent(data).accessToken
+      } catch (error: ApiException) {
+        if (outcome.resultCode != Activity.RESULT_OK && error.statusCode == CommonStatusCodes.CANCELED) null else throw error
+      }
     }
 
     /** Drops a token Drive refused (401), so the next authorize fetches a fresh one. */
