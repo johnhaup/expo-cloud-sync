@@ -9,11 +9,11 @@ Plan: `~/Projects/brain/plans/cloud-sync.md` ("CKSyncEngine", "Testing"). Module
 - A scratch clone of `v0.4.0` on mbp-1tb (deleted after), `expo prebuild -p ios`, `pod install`, then a signed Release
   build for that simulator (JS bundled, no Metro):
   `xcodebuild -workspace CloudSyncExample.xcworkspace -scheme CloudSyncExample -configuration Release
-  -destination id=<udid> CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=EKHA8NK939 -allowProvisioningUpdates
-  -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_2B672G8285.p8 -authenticationKeyID 2B672G8285
+  -destination id=<udid> CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=<team id> -allowProvisioningUpdates
+  -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_<key id>.p8 -authenticationKeyID <key id>
   -authenticationKeyIssuerID <the runner's asc.issuer> build`.
   Simulator builds sign "to run locally" with the entitlements embedded in the binary's `__entitlements` section
-  (`application-identifier EKHA8NK939.com.johnhaup.cloudsync.example`, the container, CloudKit, `aps-environment`).
+  (`application-identifier <team id>.com.johnhaup.cloudsync.example`, the container, CloudKit, `aps-environment`).
   That is enough for CloudKit on a simulator: no provisioning profile was needed.
 - Observed with `simctl spawn <udid> log stream` (subsystem `com.apple.cloudkit`, the engine's "will post event" lines),
   the app's `icloud.db` read with `sqlite3` from the app container, Maestro (`--device <udid>`) to type, and screenshots.
