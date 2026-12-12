@@ -11,7 +11,7 @@ changes whenever my apps need it to.
 ## Install
 
 ```sh
-bun add @johnhaup/expo-cloud-sync@github:johnhaup/expo-cloud-sync#v0.4.9
+bun add @johnhaup/expo-cloud-sync@github:johnhaup/expo-cloud-sync#v0.5.0
 ```
 
 A release is a tag. `build/` is committed, because a git dependency runs no build step. An app moves to a new
