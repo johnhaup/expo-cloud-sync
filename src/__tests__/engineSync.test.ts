@@ -15,6 +15,10 @@ type Fake = {
   handed: SyncRecord[];
   syncs: number;
   wipes: number;
+  /** When set, `sync()` stays unresolved (a whole-zone fetch) until the test calls `finishSync` or `failSync`. */
+  hold: boolean;
+  finishSync?: () => void;
+  failSync?: (error: Error) => void;
   emit: (event: EngineEvent) => void;
   engine: SyncEngine;
 };
@@ -28,6 +32,7 @@ function fakeEngine(account: Account = { state: "available", id: "icloud-1" }): 
     handed: [],
     syncs: 0,
     wipes: 0,
+    hold: false,
     emit: (event: EngineEvent) => listeners.forEach((listener) => listener(event)),
     engine: {
       account: async () => ({ ...fake.account }),
@@ -37,7 +42,14 @@ function fakeEngine(account: Account = { state: "available", id: "icloud-1" }): 
         fake.handed.push(...pending);
       },
       enqueue: async (records) => void fake.handed.push(...records),
-      sync: async () => void fake.syncs++,
+      sync: () => {
+        fake.syncs++;
+        if (!fake.hold) return Promise.resolve();
+        return new Promise<void>((resolve, reject) => {
+          fake.finishSync = resolve;
+          fake.failSync = reject;
+        });
+      },
       stop: async () => void (fake.running = false),
       wipe: async () => void fake.wipes++,
       addListener: (listener) => {
@@ -303,6 +315,65 @@ describe("CKSyncEngine driver", () => {
     expect(await getMeta(device.db, "last_synced_at")).toBeNull();
     await play(sync, { type: "didSync", pending: 0 });
     expect(sync.getStatus()).toMatchObject({ state: "idle", lastSyncedAt: 1_000 });
+  });
+
+  test("a sent batch settles while the native sync call is still running (gym-notebook-149)", async () => {
+    const { device, fake, sync } = await setup();
+    fake.hold = true;
+    const running = sync.syncNow();
+    await Bun.sleep(10);
+    fake.emit({ type: "sent", results: [saved("folders", "f1", 1)] });
+    await Bun.sleep(30);
+    expect(fake.finishSync).toBeDefined();
+    expect(await dirty(device.db)).toEqual([]);
+    fake.finishSync!();
+    await running;
+  });
+
+  test("not synced until the native sync call returns, though the engine reports nothing pending", async () => {
+    const { device, fake, sync } = await setup();
+    fake.hold = true;
+    const running = sync.syncNow();
+    await Bun.sleep(10);
+    fake.emit({ type: "sent", results: [saved("folders", "f1", 1)] });
+    fake.emit({ type: "didSync", pending: 0 });
+    await Bun.sleep(30);
+    expect(sync.getStatus()).toMatchObject({ state: "syncing", pending: 0 });
+    expect(await getMeta(device.db, "last_synced_at")).toBeNull();
+    fake.finishSync!();
+    await running;
+    expect(sync.getStatus()).toMatchObject({ state: "idle", lastSyncedAt: 1_000 });
+  });
+
+  test("a native sync call cancelled by turning sync off shows off, not error", async () => {
+    const { fake, sync } = await setup();
+    fake.hold = true;
+    const running = sync.syncNow();
+    await Bun.sleep(10);
+    await sync.setEnabled(false);
+    fake.failSync!(new Error("cancelled"));
+    await running;
+    expect(sync.getStatus().state).toBe("off");
+  });
+
+  test("a native sync call that fails shows the error", async () => {
+    const { fake, sync } = await setup();
+    fake.hold = true;
+    const running = sync.syncNow();
+    await Bun.sleep(10);
+    fake.failSync!(new Error("network"));
+    await running;
+    expect(sync.getStatus()).toMatchObject({ state: "error", error: "network" });
+  });
+
+  test("a fetched batch in which no local row wins hands nothing over", async () => {
+    const { device, fake, sync } = await setup();
+    await addNote(device.db, "n1", "mine at 10", 10);
+    await sync.syncNow();
+    fake.handed.length = 0;
+    await play(sync, { type: "fetched", records: [remoteNote("new", "from B", 20), remoteNote("n1", "B at 30", 30)] });
+    expect((await note(device.db, "n1"))?.body).toBe("B at 30");
+    expect(fake.handed).toEqual([]);
   });
 
   test("not synced while a row handed over has not come back, such as a conflict's winner sent again", async () => {

@@ -91,8 +91,10 @@ const isFresh = async (db) => (await getMeta(db, "fresh")) === "1";
 /** The first download finished: from now on the newer row wins, as everywhere else. */
 export const endFresh = (db) => deleteMeta(db, "fresh");
 /** Merges fetched records (parents first) inside an `applying` transaction. */
+/** Returns how many local rows won, now dirty for the cloud. */
 export async function mergeRecords(ctx, txn, records) {
     const fresh = await isFresh(txn);
+    let kept = 0;
     for (const record of [...records].sort(byTableOrder(ctx.config))) {
         const table = ctx.tables.get(record.table);
         if (!table || table.excludeKeys.includes(record.id))
@@ -101,12 +103,15 @@ export async function mergeRecords(ctx, txn, records) {
         if (verdict === "apply")
             await applyRecord(ctx, txn, table, record);
         // The local row won: it must reach the cloud even if it was not dirty. Otherwise it equals the cloud's.
-        if (verdict === "keep")
+        if (verdict === "keep") {
+            kept++;
             await markDirty(txn, table.name, record.id);
+        }
         else
             await clean(txn, table.name, record.id);
         await storeSys(txn, record, record.sys);
     }
+    return kept;
 }
 /** A save went through: keep its change tag; the row stops being dirty unless it was edited again while in flight. */
 export async function settleSaved(ctx, txn, saved) {

@@ -33,8 +33,9 @@ const versionOf = (record: SyncRecord) => `${record.updatedAt}#${record.sys ?? "
  * serialized state lives in `_sync_meta.cursor`, so everything that clears the cursor (restore detection,
  * a first sync, sign out) also makes the next engine start from scratch.
  *
- * Every event and every operation runs on one queue, in order: a state update is persisted only after the
- * records fetched before it were applied.
+ * Every event and every database operation runs on one queue, in order: a state update is persisted only after
+ * the records fetched before it were applied. The native sync call is awaited outside the queue: it returns only
+ * when a whole fetch has ended (minutes on a reinstall), and the events it produces must be handled meanwhile.
  */
 export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, engine: SyncEngine, env: SyncEnvironment = {}): CloudSync {
   let status: SyncStatus = { state: "idle", pending: 0 };
@@ -47,6 +48,12 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
   let enqueued = new Map<string, string>();
   let lastPending = -1;
   let queue: Promise<unknown> = Promise.resolve();
+  /** Bumped on every engine start: a native sync call from an engine since stopped reports nothing. */
+  let session = 0;
+  /** Native sync calls not yet returned. Not synced while one runs: its fetch may still bring records. */
+  let syncsInFlight = 0;
+  /** Changes the engine reported still pending at its last `didSync`. */
+  let enginePending = 0;
   let timers: ReturnType<typeof setInterval>[] = [];
   let unsubscribers: (() => void)[] = [];
 
@@ -94,6 +101,8 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
       const pending = pushPaused ? [] : await dirtyRecords(ctx);
       await engine.start(await getMeta(db, "cursor"), pending);
       running = true;
+      session++;
+      enginePending = 0;
       enqueued = new Map(pending.map((record) => [keyOf(record), versionOf(record)]));
       lastPending = await countPending(db);
       await emit(STOPPED.includes(status.state) ? "idle" : status.state);
@@ -113,6 +122,14 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
     await engine.enqueue(records);
   };
 
+  /** Synced only once no sync call runs, the engine has nothing left to send and every row handed over came back. */
+  const settle = async () => {
+    if (status.state !== "idle" && status.state !== "syncing" && status.state !== "error") return;
+    if (syncsInFlight || enginePending || enqueued.size || (await countPending(db))) return emit("syncing");
+    await setMeta(db, "last_synced_at", String((env.now ?? Date.now)()));
+    await emit("idle");
+  };
+
   const handle = async (event: EngineEvent) => {
     if (!running || !ctx) return;
     const context = ctx;
@@ -128,9 +145,11 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
           await emit("needsAppUpdate");
           return;
         }
-        await applying(db, (txn) => mergeRecords(context, txn, event.records));
+        // Only a local row that won makes a new dirty row; other writes are picked up by `lookForWrites`.
+        let kept = 0;
+        await applying(db, async (txn) => void (kept = await mergeRecords(context, txn, event.records)));
         notifyApplied();
-        await flush();
+        if (kept) await flush();
         await emit(status.state, status.error);
         return;
       case "sent": {
@@ -172,25 +191,36 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
         return;
       case "didSync":
         if (event.fetched) await endFresh(db);
-        if (status.state === "idle" || status.state === "syncing" || status.state === "error") {
-          // Synced only once the engine has nothing left to send and every row handed over came back.
-          if (event.pending || enqueued.size || (await countPending(db))) return emit("syncing");
-          await setMeta(db, "last_synced_at", String((env.now ?? Date.now)()));
-          await emit("idle");
-        }
+        enginePending = event.pending ?? 0;
+        await settle();
         return;
     }
   };
 
   const syncNow = async () => {
     try {
+      let mine = 0;
       await serial(async () => {
         if (!(await boot())) return;
         await flush();
-        await engine.sync();
+        mine = session;
+        syncsInFlight++;
       });
-      // Events the sync produced are queued behind it.
-      await serial(async () => undefined);
+      if (!mine) return status;
+      let failed: { error: unknown } | undefined;
+      try {
+        await engine.sync();
+      } catch (error) {
+        failed = { error };
+      }
+      // Queued behind the events the sync produced.
+      await serial(async () => {
+        syncsInFlight--;
+        // Stopped meanwhile (sync off, sign out, another account): the call was cancelled, not failed.
+        if (!running || session !== mine) return;
+        if (failed) await fail(failed.error);
+        else await settle();
+      });
     } catch (error) {
       await serial(() => fail(error));
     }
