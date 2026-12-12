@@ -15,6 +15,13 @@ struct OutgoingRow: Sendable {
 /// must never change. Record name `<table>/<id>`, fields `t` table, `u` updated_at, `v` schema version, `p` payload.
 enum RecordCoding {
   static let recordType = "Row"
+  static let maxBatch = 400
+  /// Kept well under CloudKit's 2 MB per request: payload and change tag lengths plus field names.
+  static let maxBatchBytes = 1_500_000
+
+  static func approximateSize(_ row: OutgoingRow) -> Int {
+    row.payload.utf8.count + (row.sys?.utf8.count ?? 0) + row.table.utf8.count + row.id.utf8.count + 200
+  }
   static let zoneID = CKRecordZone.ID(zoneName: "Sync", ownerName: CKCurrentUserDefaultName)
 
   static func recordID(table: String, id: String) -> CKRecord.ID {
@@ -80,6 +87,19 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
   private let lock = NSLock()
   private var outgoing: [CKRecord.ID: OutgoingRow] = [:]
   private var engine: CKSyncEngine?
+  /// Records per send (CloudKit's ceiling is 400 per operation); halved when CloudKit answers limitExceeded.
+  private var batchLimit = RecordCoding.maxBatch
+  /// Between willSendChanges and didSendChanges.
+  private var sending = false
+  /// A send pass saved or settled something: if changes are still pending when it ends, send again.
+  private var progressed = false
+  /// The longest "retry after" CloudKit gave in this send pass (Service Unavailable, Request Rate Limited).
+  private var retryAfter: TimeInterval?
+  /// Passes in a row that ended with changes pending and nothing sent: the backoff before the next one.
+  private var failedPasses = 0
+  /// A send scheduled for later is waiting; bumping `retryGeneration` calls it off.
+  private var retryWaiting = false
+  private var retryGeneration = 0
 
   init(database: CKDatabase, emit: @escaping @Sendable ([String: Any]) -> Void) {
     self.database = database
@@ -102,7 +122,33 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
 
   func enqueue(_ rows: [OutgoingRow]) {
     keep(rows)
-    currentEngine()?.state.add(pendingRecordZoneChanges: rows.map { .saveRecord(RecordCoding.recordID(table: $0.table, id: $0.id)) })
+    guard let engine = currentEngine() else { return }
+    engine.state.add(pendingRecordZoneChanges: rows.map { .saveRecord(RecordCoding.recordID(table: $0.table, id: $0.id)) })
+    // After a send pass that ended on failed records the engine can leave new pending changes alone until the
+    // next foreground (it logs `scheduleSync: 0` and sends nothing), so ask for a send unless one is running
+    // (it picks these up itself) or one is already waiting out CloudKit's retry-after.
+    if !lock.withLock({ sending || retryWaiting }) { sendAgain(engine, after: 0) }
+  }
+
+  /// Sends the pending changes, now or after `delay`. Never awaited inside a delegate call: the engine runs one
+  /// sync at a time and would wait on its own event. A later call replaces a send still waiting.
+  private func sendAgain(_ engine: CKSyncEngine, after delay: TimeInterval) {
+    let generation = lock.withLock {
+      retryGeneration += 1
+      retryWaiting = delay > 0
+      return retryGeneration
+    }
+    Task.detached { [weak self] in
+      if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+      guard let self else { return }
+      let current = self.lock.withLock {
+        guard self.retryGeneration == generation else { return false }
+        self.retryWaiting = false
+        return self.engine === engine
+      }
+      guard current else { return }
+      try? await engine.sendChanges()
+    }
   }
 
   func sync() async throws {
@@ -116,6 +162,10 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
       let engine = self.engine
       self.engine = nil
       outgoing = [:]
+      sending = false
+      retryWaiting = false
+      retryGeneration += 1
+      failedPasses = 0
       return engine
     }
     await engine?.cancelOperations()
@@ -155,16 +205,27 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
   func nextRecordZoneChangeBatch(
     _ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine
   ) async -> CKSyncEngine.RecordZoneChangeBatch? {
+    // Built here rather than with `RecordZoneChangeBatch(pendingChanges:)`, which stops at 250 records:
+    // each batch is one CKModifyRecordsOperation of about 1.5 s whatever its size, so fuller batches send faster.
     let scope = context.options.scope
-    let changes = syncEngine.state.pendingRecordZoneChanges.filter { scope.contains($0) }
-    return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: changes) { recordID in
-      guard let row = self.row(recordID) else {
+    let limit = lock.withLock { batchLimit }
+    var records: [CKRecord] = []
+    var bytes = 0
+    var gone: [CKSyncEngine.PendingRecordZoneChange] = []
+    for change in syncEngine.state.pendingRecordZoneChanges where scope.contains(change) {
+      guard case .saveRecord(let recordID) = change else { continue }
+      guard let row = row(recordID) else {
         // Pending from a persisted state but no longer dirty in JS (or JS will hand it over again).
-        syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
-        return nil
+        gone.append(change)
+        continue
       }
-      return RecordCoding.record(row)
+      let size = RecordCoding.approximateSize(row)
+      if !records.isEmpty && (records.count >= limit || bytes + size > RecordCoding.maxBatchBytes) { break }
+      records.append(RecordCoding.record(row))
+      bytes += size
     }
+    if !gone.isEmpty { syncEngine.state.remove(pendingRecordZoneChanges: gone) }
+    return records.isEmpty ? nil : CKSyncEngine.RecordZoneChangeBatch(recordsToSave: records, recordIDsToDelete: [])
   }
 
   func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
@@ -206,15 +267,42 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
     case .sentRecordZoneChanges(let sent):
       handleSent(sent, syncEngine: syncEngine)
 
-    case .willFetchChanges, .willSendChanges:
+    case .willFetchChanges:
+      emit(["type": "willSync"])
+
+    case .willSendChanges:
+      lock.withLock {
+        sending = true
+        progressed = false
+        retryAfter = nil
+      }
       emit(["type": "willSync"])
 
     case .didFetchChanges:
       // `fetched` ends a new install's first download (JS: `endFresh`).
-      emit(["type": "didSync", "fetched": true])
+      emit(["type": "didSync", "fetched": true, "pending": syncEngine.state.pendingRecordZoneChanges.count])
 
     case .didSendChanges:
-      emit(["type": "didSync"])
+      // A batch with failed records (Server Record Changed, a throttle) ends the engine's pass with the rest still
+      // pending, and the engine may schedule nothing until the next foreground. So the host keeps sending: at once
+      // after a pass that got somewhere, after CloudKit's retry-after when it gave one, else after a backoff.
+      let pending = syncEngine.state.pendingRecordZoneChanges.count
+      let delay: TimeInterval? = lock.withLock {
+        sending = false
+        guard pending > 0 else {
+          failedPasses = 0
+          return nil
+        }
+        if let retryAfter { return retryAfter }
+        if progressed {
+          failedPasses = 0
+          return 0
+        }
+        failedPasses += 1
+        return min(300, 5 * pow(2, Double(failedPasses - 1)))
+      }
+      if let delay { sendAgain(syncEngine, after: delay) }
+      emit(["type": "didSync", "pending": pending])
 
     default:
       break
@@ -225,10 +313,13 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
     var results: [[String: Any]] = []
     var again: [CKSyncEngine.PendingRecordZoneChange] = []
     var zoneMissing = false
+    var tooBig = false
+    var retry: TimeInterval?
 
     for saved in sent.savedRecords {
       guard let record = RecordCoding.syncRecord(saved), let updatedAt = (saved["u"] as? NSNumber)?.int64Value else { continue }
       drop(saved.recordID, updatedAt: updatedAt)
+      lock.withLock { progressed = true }
       results.append([
         "table": record["table"]!, "id": record["id"]!, "result": "saved",
         "sys": record["sys"]!, "updatedAt": record["updatedAt"]!,
@@ -245,6 +336,7 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
         // JS runs `decide` against the server's version and hands the row over again if it still wins.
         if let server = error.serverRecord.flatMap(RecordCoding.syncRecord) {
           drop(recordID)
+          lock.withLock { progressed = true }
           results.append(["table": table, "id": id, "result": "conflict", "server": server])
         } else {
           again.append(.saveRecord(recordID))
@@ -259,9 +351,13 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
       case .quotaExceeded:
         drop(recordID)
         results.append(["table": table, "id": id, "result": "failed", "reason": "quota"])
+      case .limitExceeded:
+        tooBig = true
+        again.append(.saveRecord(recordID))
       case .networkFailure, .networkUnavailable, .zoneBusy, .serviceUnavailable, .requestRateLimited,
-        .notAuthenticated, .operationCancelled, .batchRequestFailed, .limitExceeded:
-        // The engine retries these itself; pending again in case it dropped them.
+        .notAuthenticated, .operationCancelled, .batchRequestFailed:
+        // Pending again; `didSendChanges` schedules the next send, after CloudKit's retry-after if it gave one.
+        if let seconds = error.retryAfterSeconds { retry = max(retry ?? 0, seconds) }
         again.append(.saveRecord(recordID))
       default:
         drop(recordID)
@@ -269,6 +365,16 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
       }
     }
 
+    if let retry {
+      lock.withLock { retryAfter = max(retryAfter ?? 0, retry) }
+    }
+    if tooBig {
+      // The request was too big for CloudKit: smaller batches from now on, and another pass to send them.
+      lock.withLock {
+        batchLimit = max(1, batchLimit / 2)
+        progressed = true
+      }
+    }
     if zoneMissing {
       syncEngine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: RecordCoding.zoneID))])
     }

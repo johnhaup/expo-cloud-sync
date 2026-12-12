@@ -56,8 +56,14 @@ export async function holdForNewerSchema(ctx: Context, records: SyncRecord[]) {
 }
 
 /** Runs `task` in an exclusive transaction with the triggers silenced and foreign keys checked at commit. */
+/** How long a merge waits for the app's write lock before giving up. */
+export const BUSY_TIMEOUT_MS = 5_000;
+
 export async function applying(db: SQLiteDatabase, task: (txn: SQLiteDatabase) => Promise<void>) {
   await db.withExclusiveTransactionAsync(async (txn) => {
+    // expo-sqlite opens this connection without a busy timeout, and `BEGIN` is deferred: the first write
+    // below would fail with SQLITE_BUSY while the app writes instead of waiting for it.
+    await txn.execAsync(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     await txn.execAsync("PRAGMA defer_foreign_keys = ON");
     await setMeta(txn, "applying", "1");
     await task(txn);

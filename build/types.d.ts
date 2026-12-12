@@ -132,10 +132,11 @@ export type EngineEvent =
  | {
     type: "willSync";
 }
-/** `didFetchChanges` (`fetched: true`) / `didSendChanges`. */
+/** `didFetchChanges` (`fetched: true`) / `didSendChanges`, with the changes the engine still has to send. */
  | {
     type: "didSync";
     fetched?: boolean;
+    pending?: number;
 };
 /**
  * iOS: the native CKSyncEngine host. It owns scheduling, change tokens, retries and push; JS owns the database,
