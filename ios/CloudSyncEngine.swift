@@ -9,10 +9,16 @@ struct OutgoingRow: Sendable {
   let schemaVersion: Int64
   let payload: String
   var sys: String?
+  /// The row's file name under `sync-files/`; nil for a row without one and for a tombstone.
+  var file: String? = nil
+  /// Set for every row of a table with a file column (`EngineRecord` in `src/types.ts`): only then are the
+  /// record's `f` and `n` touched, so apps without files send exactly what they always did.
+  var fileMaxBytes: Int64? = nil
 }
 
 /// Rows travel as one generic record type: a CloudKit production schema can only be deployed by hand, so it
-/// must never change. Record name `<table>/<id>`, fields `t` table, `u` updated_at, `v` schema version, `p` payload.
+/// must never change. Record name `<table>/<id>`, fields `t` table, `u` updated_at, `v` schema version, `p` payload,
+/// and for a row with a file `f` (Asset) and `n` (String, the file's name): added in 0.5, deployed once per app that uses files.
 enum RecordCoding {
   static let recordType = "Row"
   static let maxBatch = 400
@@ -29,13 +35,34 @@ enum RecordCoding {
   }
 
   /// A record to save, rebuilt on the last known server version's system fields (its change tag) when there is one.
-  static func record(_ row: OutgoingRow) -> CKRecord {
-    let record = row.sys.flatMap(decodeSystemFields)
-      ?? CKRecord(recordType: recordType, recordID: recordID(table: row.table, id: row.id))
+  ///
+  /// The record holds only the keys set here: system fields carry no values, and CKSyncEngine saves a record's
+  /// changed keys, so a key left unset keeps the server's value. That is what protects a file this device does
+  /// not have: `f` and `n` are set when the file is here, set to nil when the row names none, and otherwise left
+  /// alone. `oversize` is called with the size of a file over the row's cap, which is not sent.
+  static func record(_ row: OutgoingRow, oversize: (Int64) -> Void = { _ in }) -> CKRecord {
+    let known = row.sys.flatMap(decodeSystemFields)
+    let record = known ?? CKRecord(recordType: recordType, recordID: recordID(table: row.table, id: row.id))
     record["t"] = row.table as CKRecordValue
     record["u"] = NSNumber(value: row.updatedAt)
     record["v"] = NSNumber(value: row.schemaVersion)
     record["p"] = row.payload as CKRecordValue
+    guard let maxBytes = row.fileMaxBytes else { return record }
+    if let name = row.file {
+      switch SyncFiles.outgoing(name, maxBytes: maxBytes) {
+      case .ready(let url):
+        record["f"] = CKAsset(fileURL: url)
+        record["n"] = name as CKRecordValue
+      case .missing:
+        break
+      case .tooBig(let size):
+        oversize(size)
+      }
+    } else if known != nil {
+      // A record saved as new has nothing to clear.
+      record["f"] = nil
+      record["n"] = nil
+    }
     return record
   }
 
@@ -49,7 +76,7 @@ enum RecordCoding {
     let prefix = "\(table)/"
     let name = record.recordID.recordName
     guard name.hasPrefix(prefix) else { return nil }
-    return [
+    var result: [String: Any] = [
       "table": table,
       "id": String(name.dropFirst(prefix.count)),
       "updatedAt": Double(updatedAt),
@@ -57,6 +84,16 @@ enum RecordCoding {
       "payload": payload,
       "sys": encodeSystemFields(record),
     ]
+    if let file = record["n"] as? String, SyncFiles.isValid(file) { result["file"] = file }
+    return result
+  }
+
+  /// A record from the cloud (fetched, or the server's side of a conflict): its file is put in place first, so
+  /// it is there when JS applies the row.
+  static func incoming(_ record: CKRecord) -> [String: Any]? {
+    guard let result = syncRecord(record) else { return nil }
+    SyncFiles.store(from: record)
+    return result
   }
 
   static func encodeSystemFields(_ record: CKRecord) -> String {
@@ -221,7 +258,14 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
       }
       let size = RecordCoding.approximateSize(row)
       if !records.isEmpty && (records.count >= limit || bytes + size > RecordCoding.maxBatchBytes) { break }
-      records.append(RecordCoding.record(row))
+      let file = row.file ?? ""
+      let cap = row.fileMaxBytes ?? 0
+      records.append(RecordCoding.record(row) { size in
+        self.emit([
+          "type": "error", "reason": "file", "table": row.table, "id": row.id,
+          "message": "cloud-sync: \(row.table) file \(file) is \(size) bytes, over the \(cap) byte limit; it was not uploaded",
+        ])
+      })
       bytes += size
     }
     if !gone.isEmpty { syncEngine.state.remove(pendingRecordZoneChanges: gone) }
@@ -248,7 +292,7 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
 
     case .fetchedRecordZoneChanges(let changes):
       // Deletions are ignored: rows are never deleted, only tombstoned.
-      let records = changes.modifications.compactMap { RecordCoding.syncRecord($0.record) }
+      let records = changes.modifications.compactMap { RecordCoding.incoming($0.record) }
       if !records.isEmpty { emit(["type": "fetched", "records": records]) }
 
     case .sentDatabaseChanges(let sent):
@@ -334,7 +378,7 @@ final class CloudSyncEngineHost: CKSyncEngineDelegate, @unchecked Sendable {
       switch error.code {
       case .serverRecordChanged:
         // JS runs `decide` against the server's version and hands the row over again if it still wins.
-        if let server = error.serverRecord.flatMap(RecordCoding.syncRecord) {
+        if let server = error.serverRecord.flatMap(RecordCoding.incoming) {
           drop(recordID)
           lock.withLock { progressed = true }
           results.append(["table": table, "id": id, "result": "conflict", "server": server])

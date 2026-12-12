@@ -18,6 +18,7 @@ export const SCHEMA = `
     updated_at INTEGER NOT NULL,
     deleted_at INTEGER
   );
+  CREATE TABLE photos (id TEXT PRIMARY KEY NOT NULL, file TEXT, updated_at INTEGER NOT NULL, deleted_at INTEGER);
 `;
 
 export const CONFIG: SyncConfig = {
@@ -25,6 +26,52 @@ export const CONFIG: SyncConfig = {
   schemaVersion: 1,
   tables: [{ name: "settings", key: "key", tombstone: null, excludeKeys: ["pro"] }, { name: "folders" }, { name: "notes" }],
 };
+
+/** `CONFIG` plus a table whose rows carry a file. */
+export const FILE_CONFIG: SyncConfig = { ...CONFIG, tables: [...CONFIG.tables, { name: "photos", fileColumn: "file", fileMaxBytes: 100 }] };
+
+type Call = (url: string, init?: RequestInit) => Promise<Response>;
+
+/** A device's `sync-files/` directory in memory: a file is its content as a string. `fetch` serves the two HTTP calls. */
+export function fakeFileStore(fetch: Call = async () => new Response(null, { status: 500 })) {
+  const store = {
+    files: new Map<string, { content: string; modifiedAt: number }>(),
+    clock: 0,
+    /** The next downloads throw (the network dropped), this many times. */
+    failReceives: 0,
+    sent: [] as string[],
+    received: [] as string[],
+    put(name: string, content = name) {
+      store.files.set(name, { content, modifiedAt: store.clock });
+    },
+    names: () => [...store.files.keys()].sort(),
+    list: async () => [...store.files].map(([name, file]) => ({ name, size: file.content.length, modifiedAt: file.modifiedAt })),
+    remove: async (name: string) => void store.files.delete(name),
+    async send(name: string, url: string, headers: Record<string, string>) {
+      store.sent.push(name);
+      const response = await fetch(url, { method: "PUT", headers, body: store.files.get(name)!.content });
+      return { status: response.status, body: await response.text() };
+    },
+    async receive(name: string, url: string, headers: Record<string, string>) {
+      store.received.push(name);
+      if (store.failReceives > 0) {
+        store.failReceives--;
+        throw new Error("network down");
+      }
+      const response = await fetch(url, { headers });
+      const body = await response.text();
+      if (!response.ok) return { status: response.status, body };
+      store.put(name, body);
+      return { status: response.status, body: "" };
+    },
+  };
+  return store;
+}
+
+export type FakeFileStore = ReturnType<typeof fakeFileStore>;
+
+export const addPhoto = (db: SQLiteDatabase, id: string, file: string | null, at: number) =>
+  db.runAsync("INSERT INTO photos (id, file, updated_at) VALUES (?, ?, ?)", id, file, at);
 
 /**
  * A device on a new database. Unless `fresh`, it is treated as one whose first download already finished

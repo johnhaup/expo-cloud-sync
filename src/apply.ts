@@ -1,6 +1,7 @@
 import type { SQLiteBindValue, SQLiteDatabase } from "expo-sqlite";
 
 import { columnsOf, deleteMeta, getMeta, notExcluded, quote, resolveTable, setMeta, type Table } from "./install";
+import { isSyncFileName } from "./files";
 import { decide, payloadOf, type Row } from "./merge";
 import type { Account, SyncConfig, SyncRecord, SyncState } from "./types";
 
@@ -194,6 +195,8 @@ export async function dirtyRecords(ctx: Context): Promise<SyncRecord[]> {
       table.name,
     );
     for (const { _sync_sys: sys, ...row } of rows) {
+      // A tombstone names no file: its copy in the cloud is no longer wanted.
+      const file = table.fileColumn && !(table.tombstone && row[table.tombstone] != null) ? row[table.fileColumn] : undefined;
       records.push({
         table: table.name,
         id: String(row[table.key]),
@@ -201,6 +204,7 @@ export async function dirtyRecords(ctx: Context): Promise<SyncRecord[]> {
         schemaVersion: config.schemaVersion,
         payload: payloadOf(row),
         ...(sys == null ? {} : { sys }),
+        ...(isSyncFileName(file) ? { file } : {}),
       });
     }
   }

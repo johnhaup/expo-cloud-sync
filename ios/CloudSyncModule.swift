@@ -10,9 +10,13 @@ struct SyncRecordArg: Record {
   @Field var schemaVersion: Double = 0
   @Field var payload: String = ""
   @Field var sys: String? = nil
+  @Field var file: String? = nil
+  @Field var fileMaxBytes: Double? = nil
 
   var row: OutgoingRow {
-    OutgoingRow(table: table, id: id, updatedAt: Int64(updatedAt), schemaVersion: Int64(schemaVersion), payload: payload, sys: sys)
+    OutgoingRow(
+      table: table, id: id, updatedAt: Int64(updatedAt), schemaVersion: Int64(schemaVersion), payload: payload, sys: sys,
+      file: file, fileMaxBytes: fileMaxBytes.map { Int64($0) })
   }
 }
 

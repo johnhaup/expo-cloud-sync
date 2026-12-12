@@ -5,17 +5,25 @@ import {
   installSync,
   memoryTransport,
   type MemoryCloud,
+  saveSyncFile,
   type SyncConfig,
+  syncFileUri,
   useCloudSync,
 } from "@johnhaup/expo-cloud-sync";
+import { File, Paths } from "expo-file-system";
 import { SQLiteProvider, type SQLiteDatabase, useSQLiteContext } from "expo-sqlite";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useMemo, useState } from "react";
 import { Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, useColorScheme, View } from "react-native";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 const CONFIG: SyncConfig = { app: "cloud-sync-example", schemaVersion: SCHEMA_VERSION, tables: [{ name: "notes" }] };
+/**
+ * The platform's database syncs a file with each note. The two in-memory devices do not: all three share this
+ * process's one `sync-files/` directory, and each would remove the files only another's rows name.
+ */
+const FILE_CONFIG: SyncConfig = { ...CONFIG, tables: [{ name: "notes", fileColumn: "file" }] };
 
 async function migrate(db: SQLiteDatabase) {
   await db.execAsync(`
@@ -27,6 +35,8 @@ async function migrate(db: SQLiteDatabase) {
       deleted_at INTEGER
     );
   `);
+  const columns = await db.getAllAsync<{ name: string }>("PRAGMA table_info(notes)");
+  if (!columns.some((column) => column.name === "file")) await db.execAsync("ALTER TABLE notes ADD COLUMN file TEXT");
 }
 
 /**
@@ -36,7 +46,7 @@ async function migrate(db: SQLiteDatabase) {
  */
 const initPlatform = async (db: SQLiteDatabase) => {
   await migrate(db);
-  await installSync(db, CONFIG);
+  await installSync(db, FILE_CONFIG);
 };
 const initDevice = {
   a: async (db: SQLiteDatabase) => {
@@ -51,14 +61,25 @@ const initDevice = {
 
 const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
-type Note = { id: string; body: string; updated_at: number };
+type Note = { id: string; body: string; updated_at: number; file: string | null };
 
 const readNotes = (db: SQLiteDatabase) =>
-  db.getAllAsync<Note>("SELECT id, body, updated_at FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC");
+  db.getAllAsync<Note>("SELECT id, body, updated_at, file FROM notes WHERE deleted_at IS NULL ORDER BY updated_at DESC");
 const addNote = (db: SQLiteDatabase, body: string) =>
   db.runAsync("INSERT INTO notes (id, body, updated_at) VALUES (?, ?, ?)", newId(), body, Date.now());
 const saveNote = (db: SQLiteDatabase, id: string, body: string) =>
   db.runAsync("UPDATE notes SET body = ?, updated_at = ? WHERE id = ?", body, Date.now(), id);
+/** Stands in for a photo: a small new file copied into `sync-files/`, its name written to the row. */
+async function attachFile(db: SQLiteDatabase, id: string) {
+  const source = new File(Paths.cache, "attachment.txt");
+  await source.write(`Attached ${new Date().toISOString()}`);
+  const name = await saveSyncFile(source.uri);
+  await db.runAsync("UPDATE notes SET file = ?, updated_at = ? WHERE id = ?", name, Date.now(), id);
+}
+const fileLabel = (name: string) => {
+  const file = new File(syncFileUri(name));
+  return file.exists ? `${name} (${file.size} bytes)` : `${name} (not here yet)`;
+};
 /** A tombstone: synced tables never hard-delete. */
 const deleteNote = (db: SQLiteDatabase, id: string) => {
   const now = Date.now();
@@ -112,7 +133,7 @@ export default function App() {
       </Text>
       <SQLiteProvider databaseName="icloud.db" onInit={initPlatform}>
         {/* iOS needs the iCloud container and a signed-in account; Android a Google Cloud OAuth client and a sign-in. */}
-        <CloudSyncProvider config={CONFIG}>
+        <CloudSyncProvider config={FILE_CONFIG}>
           <Notes name={PLATFORM_CLOUD} colors={colors} />
         </CloudSyncProvider>
       </SQLiteProvider>
@@ -213,6 +234,7 @@ function Notes({ name, colors }: { name: string; colors: Colors }) {
         {sync.accountLabel ? <Text style={{ color: colors.muted }}>Syncing as {sync.accountLabel}</Text> : null}
         {sync.lastSyncedAt ? <Text style={{ color: colors.muted }}>Last synced {new Date(sync.lastSyncedAt).toLocaleTimeString()}</Text> : null}
         {sync.error ? <Text style={{ color: colors.danger }}>{sync.error}</Text> : null}
+        {sync.fileError ? <Text style={{ color: colors.danger }}>{sync.fileError}</Text> : null}
         <Toggle label="Sync on" value={sync.state !== "off"} colors={colors} onChange={(on) => void sync.setEnabled(on)} />
         <Button label="Sync now" colors={colors} onPress={() => void sync.syncNow()} />
         {sync.state === "accountChanged" ? (
@@ -276,7 +298,13 @@ function Notes({ name, colors }: { name: string; colors: Colors }) {
           <View key={note.id} style={styles.row}>
             <Pressable style={styles.note} onPress={() => setEditing({ id: note.id, body: note.body })}>
               <Text style={{ color: colors.text }}>{note.body}</Text>
+              {note.file ? (
+                <Text testID={`file-${note.body}`} style={{ color: colors.muted }}>
+                  {fileLabel(note.file)}
+                </Text>
+              ) : null}
             </Pressable>
+            {name === PLATFORM_CLOUD ? <Button label="Attach file" colors={colors} onPress={() => after(attachFile(db, note.id))} /> : null}
             <Button label="Delete" colors={colors} onPress={() => after(deleteNote(db, note.id))} />
           </View>
         ),

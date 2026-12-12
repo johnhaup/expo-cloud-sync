@@ -1,4 +1,5 @@
-import type { Account, PushContext, PushResult, SyncRecord, Transport } from "../types";
+import { isSyncFileName } from "../files";
+import type { Account, FileStore, PushContext, PushResult, SyncRecord, Transport, TransportFiles } from "../types";
 import { driveApi, DriveError, type DriveApiOptions, type DriveFile } from "./driveApi";
 
 /**
@@ -9,12 +10,16 @@ import { driveApi, DriveError, type DriveApiOptions, type DriveFile } from "./dr
  *
  * Names: `<app>.<deviceId>.base.json` and `<app>.<deviceId>.delta.json` (the app prefix keeps apps apart if two
  * ever share a Google Cloud project). The cursor is JSON `{ files: { [fileId]: version }, own?: baseFileId }`.
+ *
+ * A row's file (`SyncTable.fileColumn`) is one more Drive file, `<app>.f.<name>`, written once and never changed.
  */
 export type DriveTransportOptions = DriveApiOptions & {
   app: string;
   /** This install's id (`_sync_meta.device_id`): its files are skipped on pull. */
   deviceId: () => Promise<string>;
   now?: () => number;
+  /** The app's `sync-files/` directory. Without it the transport has no `files`. */
+  files?: FileStore;
 };
 
 /** A delta above this many rows, or above a fifth of all of this device's rows, is folded into the base. */
@@ -35,7 +40,16 @@ const stripped = ({ sys: _sys, ...record }: SyncRecord): SyncRecord => record;
 
 export const fileName = (app: string, deviceId: string, kind: Kind) => `${app}.${deviceId}.${kind}.json`;
 
+export const attachmentName = (app: string, name: string) => `${app}.f.${name}`;
+
+/** The row file a Drive file holds, or undefined for anything else. Device ids hold no dot, so `f` is never one. */
+function parseAttachment(app: string, name: string) {
+  const prefix = attachmentName(app, "");
+  return name.startsWith(prefix) && isSyncFileName(name.slice(prefix.length)) ? name.slice(prefix.length) : undefined;
+}
+
 function parseName(app: string, name: string): { deviceId: string; kind: Kind } | undefined {
+  if (name.startsWith(attachmentName(app, ""))) return undefined;
   const match = /^(.+)\.(base|delta)\.json$/.exec(name);
   if (!match || !match[1].startsWith(`${app}.`)) return undefined;
   return { deviceId: match[1].slice(app.length + 1), kind: match[2] as Kind };
@@ -49,9 +63,13 @@ export function driveTransport(options: DriveTransportOptions): Transport {
   const api = driveApi(options);
   let known: { token: string; account: Account } | undefined;
   let own: Own | undefined;
+  /** The last listing of the folder: every pull makes one, and the cycle's file steps read it instead of listing again. */
+  let listed: DriveFile[] | undefined;
+
+  const listAll = async () => (listed = await api.list());
 
   const appFiles = async () =>
-    (await api.list()).flatMap((file) => {
+    (await listAll()).flatMap((file) => {
       const parsed = parseName(app, file.name);
       return parsed ? [{ ...file, ...parsed }] : [];
     });
@@ -123,7 +141,52 @@ export function driveTransport(options: DriveTransportOptions): Transport {
     return stored?.updatedAt === record.updatedAt && stored.payload === record.payload && stored.schemaVersion === record.schemaVersion;
   };
 
+  const store = options.files;
+  const attachments = async () =>
+    (listed ?? (await listAll())).flatMap((file) => {
+      const name = parseAttachment(app, file.name);
+      return name === undefined ? [] : [{ id: file.id, name, modifiedAt: file.modifiedTime ? Date.parse(file.modifiedTime) : now() }];
+    });
+
+  const files: TransportFiles | undefined = store && {
+    list: attachments,
+
+    async upload(name) {
+      try {
+        const file = await api.uploadFile(attachmentName(app, name), (url, headers) => store.send(name, url, headers));
+        listed?.push(file);
+        return "saved";
+      } catch (error) {
+        if (error instanceof DriveError && (error.kind === "quota" || error.kind === "retry")) return error.kind;
+        throw error;
+      }
+    },
+
+    async download(name) {
+      const file = (await attachments()).find((candidate) => candidate.name === name);
+      if (!file) return false;
+      try {
+        await api.downloadFile(file.id, (url, headers) => store.receive(name, url, headers));
+        return true;
+      } catch (error) {
+        if (!(error instanceof DriveError && error.kind === "notFound")) throw error;
+        // Deleted since the listing.
+        listed = listed?.filter((candidate) => candidate.id !== file.id);
+        return false;
+      }
+    },
+
+    async remove(name) {
+      for (const file of (await attachments()).filter((candidate) => candidate.name === name)) {
+        await api.remove(file.id);
+        listed = listed?.filter((candidate) => candidate.id !== file.id);
+      }
+    },
+  };
+
   return {
+    files,
+
     /** Asks for a token silently before every cycle (they last an hour); the account comes from Drive's `about`. */
     async account() {
       const token = await api.authorize(false);
@@ -140,7 +203,10 @@ export function driveTransport(options: DriveTransportOptions): Transport {
           throw error;
         }
       }
-      if (own && own.accountId !== known.account.id) own = undefined;
+      if (own && own.accountId !== known.account.id) {
+        own = undefined;
+        listed = undefined;
+      }
       return { ...known.account };
     },
 
@@ -186,7 +252,11 @@ export function driveTransport(options: DriveTransportOptions): Transport {
     /** "Delete synced copy": every file of this app in appDataFolder, from every device. */
     async wipe() {
       own = undefined;
-      for (const file of await appFiles()) await api.remove(file.id);
+      const files = await listAll();
+      listed = undefined;
+      for (const file of files) {
+        if (parseName(app, file.name) || parseAttachment(app, file.name) !== undefined) await api.remove(file.id);
+      }
     },
 
     async signIn() {
@@ -198,6 +268,7 @@ export function driveTransport(options: DriveTransportOptions): Transport {
       const email = known?.account.label ?? (await api.about().catch(() => undefined))?.emailAddress;
       own = undefined;
       known = undefined;
+      listed = undefined;
       api.forget();
       // Best effort: on older Play services (24.23 on the API 35 emulator) revokeAccess never completes, and where it
       // does Google may keep the grant anyway. Signed out is the device's own `signed_out` flag, set before this.

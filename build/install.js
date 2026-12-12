@@ -1,8 +1,11 @@
+export const DEFAULT_FILE_MAX_BYTES = 1024 * 1024;
 export const resolveTable = (table) => ({
     name: table.name,
     key: table.key ?? "id",
     tombstone: table.tombstone === undefined ? "deleted_at" : table.tombstone,
     excludeKeys: table.excludeKeys ?? [],
+    fileColumn: table.fileColumn ?? null,
+    fileMaxBytes: table.fileMaxBytes ?? DEFAULT_FILE_MAX_BYTES,
 });
 export const quote = (name) => `"${name.replaceAll('"', '""')}"`;
 const literal = (value) => `'${value.replaceAll("'", "''")}'`;
@@ -75,7 +78,7 @@ export async function installSyncWith(db, config, deviceId) {
         const columns = await columnsOf(db, table.name);
         if (!columns.length)
             throw new Error(`cloud-sync: table ${table.name} does not exist`);
-        for (const column of [table.key, "updated_at", table.tombstone]) {
+        for (const column of [table.key, "updated_at", table.tombstone, table.fileColumn]) {
             if (column && !columns.includes(column))
                 throw new Error(`cloud-sync: ${table.name} has no column ${column}`);
         }

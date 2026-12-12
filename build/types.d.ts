@@ -11,6 +11,8 @@ export type SyncRecord = {
     payload: string;
     /** iOS only: base64 of the CKRecord system fields. */
     sys?: string;
+    /** The row's file (`SyncTable.fileColumn`): its name under `sync-files/`. Absent for a row without one and for a tombstone. */
+    file?: string;
 };
 export type SyncTable = {
     name: string;
@@ -20,8 +22,14 @@ export type SyncTable = {
     tombstone?: string | null;
     /** Rows never synced (settings that belong to the phone). */
     excludeKeys?: string[];
-    /** Ticket M7: column holding a file name under Paths.document/sync-files. */
+    /**
+     * A column holding the name of a file in `<documents>/sync-files/` that travels with the row. Files are
+     * immutable: a new file gets a new name (`saveSyncFile`), so the row changes and syncs. Names are letters,
+     * digits, `.`, `_` and `-`. Adding a file column to a table is a schema change: bump `schemaVersion`.
+     */
     fileColumn?: string;
+    /** Files above this are not uploaded (`SyncStatus.fileError`); the row still syncs. Default 1 MiB. */
+    fileMaxBytes?: number;
 };
 /** `tables` lists parents before children. */
 export type SyncConfig = {
@@ -38,6 +46,8 @@ export type SyncStatus = {
     /** Rows changed here and not yet in the cloud. */
     pending: number;
     error?: string;
+    /** A row's file was left out of the cloud (over `fileMaxBytes`). The row itself synced; the state says nothing about it. */
+    fileError?: string;
 };
 export type Account = {
     state: "available" | "none" | "restricted";
@@ -70,6 +80,46 @@ export type PushContext = {
     app: string;
     schemaVersion: number;
 };
+/** A file of the app's `sync-files/` directory. */
+export type LocalFile = {
+    name: string;
+    size: number; /** ms since epoch. */
+    modifiedAt: number;
+};
+/**
+ * The app's `sync-files/` directory as the sync needs it. `localFiles.ts` implements it with expo-file-system;
+ * tests pass a map. The two HTTP calls stream between the file and the network, so file bytes never enter JS.
+ */
+export interface FileStore {
+    list(): Promise<LocalFile[]>;
+    /** A file already gone counts as removed. */
+    remove(name: string): Promise<void>;
+    /** PUTs the file as the request body. Resolves for any HTTP status. */
+    send(name: string, url: string, headers: Record<string, string>): Promise<{
+        status: number;
+        body: string;
+    }>;
+    /** GETs `url` into the file, which appears (or is replaced) only once the whole body arrived. Resolves for any HTTP status. */
+    receive(name: string, url: string, headers: Record<string, string>): Promise<{
+        status: number;
+        body: string;
+    }>;
+}
+/** A file in the cloud, by the name its row holds. */
+export type CloudFile = {
+    name: string; /** ms since epoch. */
+    modifiedAt: number;
+};
+/** A cloud that keeps files beside the rows (Google Drive). CloudKit carries them on the row's record instead. */
+export interface TransportFiles {
+    /** The cloud's files as of this cycle's pull, plus what this device uploaded since. */
+    list(): Promise<CloudFile[]>;
+    /** Sends the local file. Quota and "try later" come back as values; anything else throws. */
+    upload(name: string): Promise<"saved" | "quota" | "retry">;
+    /** Fetches the file into `sync-files/`. False when the cloud does not have it. */
+    download(name: string): Promise<boolean>;
+    remove(name: string): Promise<void>;
+}
 export interface Transport {
     account(): Promise<Account>;
     pull(cursor: string | null): Promise<PullResult>;
@@ -80,6 +130,8 @@ export interface Transport {
     signIn?(): Promise<boolean>;
     /** Android: revoke access. */
     signOut?(): Promise<void>;
+    /** Android: the rows' files. */
+    files?: TransportFiles;
 }
 /** iOS: what CKSyncEngine reports about one record it tried to save. */
 export type EngineSaveResult = {
@@ -128,6 +180,14 @@ export type EngineEvent =
     reason: "quota" | "other";
     message?: string;
 }
+/** A row went up without its file, which is over the table's `fileMaxBytes`. */
+ | {
+    type: "error";
+    reason: "file";
+    table: string;
+    id: string;
+    message: string;
+}
 /** `willFetchChanges` / `willSendChanges`. */
  | {
     type: "willSync";
@@ -142,12 +202,20 @@ export type EngineEvent =
  * iOS: the native CKSyncEngine host. It owns scheduling, change tokens, retries and push; JS owns the database,
  * the merge and the engine's persisted state. Implemented by `native.ts` and by a fake in tests.
  */
+/**
+ * iOS: a row handed to the engine. `fileMaxBytes` is set for every row of a table with a file column, and tells
+ * native to manage the record's asset: `file` present and on disk within the cap is attached, `file` absent
+ * clears it, a file that is missing or too big leaves the cloud's asset as it is.
+ */
+export type EngineRecord = SyncRecord & {
+    fileMaxBytes?: number;
+};
 export interface SyncEngine {
     account(): Promise<Account>;
     /** Creates the engine from its persisted state (null: a first sync) with the dirty rows already pending. */
-    start(state: string | null, pending: SyncRecord[]): Promise<void>;
+    start(state: string | null, pending: EngineRecord[]): Promise<void>;
     /** Hands over rows to save: native keeps their payloads, so building a batch never waits on JS. */
-    enqueue(records: SyncRecord[]): Promise<void>;
+    enqueue(records: EngineRecord[]): Promise<void>;
     /** Fetch, then send, now. */
     sync(): Promise<void>;
     /** Cancels and drops the engine; its last persisted state stays with JS. */
