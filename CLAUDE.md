@@ -28,6 +28,9 @@ bun run check        # all of the above
 - Releases are tags (`v0.1.0`); apps move by changing the tag in their `package.json`. The repo is public
   (John, 2026-11-23), so apps depend on `github:johnhaup/expo-cloud-sync#<tag>`; it installs on the Air, mbp-1tb
   and the Linux worker. If it goes private again, bun can only fetch it over `git+ssh://`.
+- GitHub rulesets (John, 2026-12-11): `main` takes no force push and cannot be deleted; a pushed `v*` tag can
+  never be moved or deleted. A wrong release is fixed with the next tag. The repo is public: nothing private goes
+  into code, notes, commit messages, issues or pull requests (no keys, issuer ids, account passwords, OAuth clients).
 - `src/apply.ts`, `src/cycle.ts`, `src/engineSync.ts`, `src/install.ts`, `src/merge.ts` and `src/cloudSync.ts` never
   import `react-native` or the native module, so they run under `bun test`. Platform wiring lives in `src/create.ts`.
 - iOS runs CKSyncEngine (`src/engineSync.ts` + `ios/CloudSyncEngine.swift`), Android the pull/push cycle
