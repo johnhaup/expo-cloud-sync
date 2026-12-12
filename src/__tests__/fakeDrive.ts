@@ -1,6 +1,6 @@
 import type { DriveAuth, Fetch } from "../drive/driveApi";
 
-type StoredFile = { id: string; name: string; version: number; content: string };
+type StoredFile = { id: string; name: string; version: number; content: string; modifiedAt: number };
 type Failure = { status: number; reason?: string; method?: string; path?: string };
 
 /**
@@ -22,6 +22,8 @@ export function createFakeDrive() {
     /** The token Google's client hands out, and the ones Drive accepts. */
     current: "token-0",
     valid: new Set(["token-0"]),
+    /** Drive's clock (ms): stamps `modifiedTime` on every write. */
+    clock: 0,
     /** Files per list page. */
     pageSize: 100,
     /** Uploads fail with storageQuotaExceeded while set. */
@@ -94,7 +96,7 @@ export function createFakeDrive() {
         const start = Number(url.searchParams.get("pageToken") ?? 0);
         const page = all.slice(start, start + drive.pageSize);
         return reply(200, {
-          files: page.map(({ id, name, version }) => ({ id, name, version: String(version) })),
+          files: page.map(({ id, name, version, modifiedAt }) => ({ id, name, version: String(version), modifiedTime: new Date(modifiedAt).toISOString() })),
           ...(start + drive.pageSize < all.length ? { nextPageToken: String(start + drive.pageSize) } : {}),
         });
       }
@@ -124,10 +126,10 @@ export function createFakeDrive() {
         openSessions.delete(session);
         const existing = open.id ? drive.files.get(open.id) : undefined;
         const file = existing
-          ? { ...existing, version: existing.version + 1, content: String(init.body) }
-          : { id: `file-${++ids}`, name, version: 1, content: String(init.body) };
+          ? { ...existing, version: existing.version + 1, content: String(init.body), modifiedAt: drive.clock }
+          : { id: `file-${++ids}`, name, version: 1, content: String(init.body), modifiedAt: drive.clock };
         drive.files.set(file.id, file);
-        return reply(200, { id: file.id, name: file.name, version: String(file.version) });
+        return reply(200, { id: file.id, name: file.name, version: String(file.version), modifiedTime: new Date(file.modifiedAt).toISOString() });
       }
       return error(400, `unhandled ${method} ${path}`);
     }) as Fetch,

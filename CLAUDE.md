@@ -31,8 +31,9 @@ bun run check        # all of the above
 - GitHub rulesets (John, 2026-12-11): `main` takes no force push and cannot be deleted; a pushed `v*` tag can
   never be moved or deleted. A wrong release is fixed with the next tag. The repo is public: nothing private goes
   into code, notes, commit messages, issues or pull requests (no keys, issuer ids, account passwords, OAuth clients).
-- `src/apply.ts`, `src/cycle.ts`, `src/engineSync.ts`, `src/install.ts`, `src/merge.ts` and `src/cloudSync.ts` never
-  import `react-native` or the native module, so they run under `bun test`. Platform wiring lives in `src/create.ts`.
+- `src/apply.ts`, `src/cycle.ts`, `src/engineSync.ts`, `src/files.ts`, `src/install.ts`, `src/merge.ts` and
+  `src/cloudSync.ts` never import `react-native`, `expo-file-system` or the native module, so they run under
+  `bun test`. Platform wiring lives in `src/create.ts` and `src/localFiles.ts` (the `sync-files/` directory).
 - iOS runs CKSyncEngine (`src/engineSync.ts` + `ios/CloudSyncEngine.swift`), Android the pull/push cycle
   (`src/cycle.ts`); both merge through `src/apply.ts`. Apps target iOS 17.0 (`ios.deploymentTarget`).
 - Every change to the merge rules, triggers or cycle gets a test in `src/__tests__/`.

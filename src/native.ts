@@ -1,15 +1,15 @@
 import { NativeModule, requireNativeModule } from "expo";
 
 import type { DriveAuth } from "./drive/driveApi";
-import type { Account, EngineEvent, SyncEngine, SyncRecord } from "./types";
+import type { Account, EngineEvent, EngineRecord, SyncEngine } from "./types";
 
 declare class CloudSyncNative extends NativeModule<{ onEngineEvent: (event: EngineEvent) => void }> {
   /** This install's id, kept where no backup reaches. */
   deviceIdAsync(): Promise<string>;
   // iOS only: the CKSyncEngine host (ios/CloudSyncEngine.swift).
   accountAsync(): Promise<Account>;
-  startAsync(state: string | null, pending: SyncRecord[]): Promise<void>;
-  enqueueAsync(records: SyncRecord[]): Promise<void>;
+  startAsync(state: string | null, pending: EngineRecord[]): Promise<void>;
+  enqueueAsync(records: EngineRecord[]): Promise<void>;
   syncAsync(): Promise<void>;
   stopAsync(): Promise<void>;
   wipeAsync(): Promise<void>;

@@ -3,7 +3,7 @@ import type { SQLiteDatabase } from "expo-sqlite";
 import { countPending } from "./apply";
 import { runCycle } from "./cycle";
 import { beginFirstSync, deleteMeta, getMeta, setMeta } from "./install";
-import type { CloudSync, SyncConfig, SyncStatus, Transport } from "./types";
+import type { CloudSync, FileStore, SyncConfig, SyncStatus, Transport } from "./types";
 
 /** What the sync needs from the platform; `create.ts` wires React Native's AppState, tests pass fakes. */
 export type SyncEnvironment = {
@@ -13,6 +13,8 @@ export type SyncEnvironment = {
   /** A periodic cycle while active (Android has no push). */
   foregroundPollMs?: number;
   now?: () => number;
+  /** The app's `sync-files/` directory, for tables with a `fileColumn`. */
+  files?: FileStore;
 };
 
 const WRITE_POLL_MS = 2_000;
@@ -51,6 +53,7 @@ export function createCloudSyncWith(
     const result = await runCycle(db, config, transport, {
       pushPaused,
       now: env.now,
+      files: env.files,
       onSyncing: () => emit({ ...status, state: "syncing", error: undefined }),
     });
     if (result.state === "quotaExceeded") pushPaused = true;
@@ -72,6 +75,7 @@ export function createCloudSyncWith(
       lastSyncedAt: lastSyncedAt ? Number(lastSyncedAt) : undefined,
       accountLabel: result.account?.label,
       error: result.error,
+      fileError: result.fileError,
     });
     if (result.applied.length) remoteListeners.forEach((listener) => listener(result.applied));
     return status;

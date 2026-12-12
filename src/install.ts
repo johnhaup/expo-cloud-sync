@@ -3,13 +3,24 @@ import type { SQLiteDatabase } from "expo-sqlite";
 import type { SyncConfig, SyncTable } from "./types";
 
 /** A table's config with its defaults filled in. */
-export type Table = { name: string; key: string; tombstone: string | null; excludeKeys: string[] };
+export type Table = {
+  name: string;
+  key: string;
+  tombstone: string | null;
+  excludeKeys: string[];
+  fileColumn: string | null;
+  fileMaxBytes: number;
+};
+
+export const DEFAULT_FILE_MAX_BYTES = 1024 * 1024;
 
 export const resolveTable = (table: SyncTable): Table => ({
   name: table.name,
   key: table.key ?? "id",
   tombstone: table.tombstone === undefined ? "deleted_at" : table.tombstone,
   excludeKeys: table.excludeKeys ?? [],
+  fileColumn: table.fileColumn ?? null,
+  fileMaxBytes: table.fileMaxBytes ?? DEFAULT_FILE_MAX_BYTES,
 });
 
 export const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -104,7 +115,7 @@ export async function installSyncWith(db: SQLiteDatabase, config: SyncConfig, de
   for (const table of tables) {
     const columns = await columnsOf(db, table.name);
     if (!columns.length) throw new Error(`cloud-sync: table ${table.name} does not exist`);
-    for (const column of [table.key, "updated_at", table.tombstone]) {
+    for (const column of [table.key, "updated_at", table.tombstone, table.fileColumn]) {
       if (column && !columns.includes(column)) throw new Error(`cloud-sync: ${table.name} has no column ${column}`);
     }
   }

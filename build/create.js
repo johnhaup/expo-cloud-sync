@@ -3,6 +3,7 @@ import { createCloudSyncWith } from "./cloudSync";
 import { driveTransport } from "./drive/driveTransport";
 import { createEngineSyncWith } from "./engineSync";
 import { getMeta, installSyncWith } from "./install";
+import { localFileStore } from "./localFiles";
 import { getDeviceIdAsync, nativeGoogleAuth, nativeSyncEngine } from "./native";
 import { createMemoryCloud, memoryTransport } from "./testing/memoryTransport";
 /** iOS launch argument (`-cloudSyncMock YES`) that swaps the cloud for an in-memory one with a signed-in account. */
@@ -32,6 +33,7 @@ export function createCloudSync(db, config, transport) {
             },
         },
         foregroundPollMs: Platform.OS === "android" ? 60_000 : undefined,
+        files: config.tables.some((table) => table.fileColumn) ? localFileStore() : undefined,
     };
     if (isMockLaunch())
         transport ??= memoryTransport((mockCloud ??= createMemoryCloud()));
@@ -41,6 +43,7 @@ export function createCloudSync(db, config, transport) {
         transport = driveTransport({
             app: config.app,
             auth: nativeGoogleAuth(),
+            files: env.files,
             deviceId: async () => (await getMeta(db, "device_id")) ?? (await getDeviceIdAsync()),
         });
     }

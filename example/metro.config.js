@@ -15,6 +15,7 @@ config.resolver.blockList = [
   new RegExp(`${path.resolve(root, "node_modules", "react-native")}/`),
   new RegExp(`${path.resolve(root, "node_modules", "expo")}/`),
   new RegExp(`${path.resolve(root, "node_modules", "expo-sqlite")}/`),
+  new RegExp(`${path.resolve(root, "node_modules", "expo-file-system")}/`),
 ];
 
 module.exports = config;

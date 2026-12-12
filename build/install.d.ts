@@ -6,7 +6,10 @@ export type Table = {
     key: string;
     tombstone: string | null;
     excludeKeys: string[];
+    fileColumn: string | null;
+    fileMaxBytes: number;
 };
+export declare const DEFAULT_FILE_MAX_BYTES: number;
 export declare const resolveTable: (table: SyncTable) => Table;
 export declare const quote: (name: string) => string;
 /** SQL condition on `column` that leaves out the table's excluded keys ("1" when there are none). */

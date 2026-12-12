@@ -30,6 +30,7 @@ export function createCloudSyncWith(db, config, transport, env = {}) {
         const result = await runCycle(db, config, transport, {
             pushPaused,
             now: env.now,
+            files: env.files,
             onSyncing: () => emit({ ...status, state: "syncing", error: undefined }),
         });
         if (result.state === "quotaExceeded")
@@ -54,6 +55,7 @@ export function createCloudSyncWith(db, config, transport, env = {}) {
             lastSyncedAt: lastSyncedAt ? Number(lastSyncedAt) : undefined,
             accountLabel: result.account?.label,
             error: result.error,
+            fileError: result.fileError,
         });
         if (result.applied.length)
             remoteListeners.forEach((listener) => listener(result.applied));

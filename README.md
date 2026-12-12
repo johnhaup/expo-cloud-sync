@@ -48,6 +48,36 @@ const sync = useCloudSync(); // sync.state, sync.setEnabled(on), sync.syncNow()
 
 `example/` is a small app that does all of this against one `notes` table.
 
+## Files
+
+A row can carry one file, such as a photo. Name the column in the config, and keep the file's name in it:
+
+```tsx
+import { saveSyncFile, syncFileUri } from "@johnhaup/expo-cloud-sync";
+
+const CONFIG: SyncConfig = { app: "my-app", schemaVersion: 2, tables: [{ name: "exercises", fileColumn: "image" }] };
+
+// Copy the (already downscaled) picture into <documents>/sync-files/ under a new name, then write the row.
+const name = await saveSyncFile(pickedUri);
+await db.runAsync("UPDATE exercises SET image = ?, updated_at = ? WHERE id = ?", name, Date.now(), id);
+
+// The row can arrive before its file, and a file can be missing for good: show a placeholder on error.
+<Image source={{ uri: syncFileUri(row.image) }} onError={showPlaceholder} />;
+```
+
+- Files are immutable. A new picture is a new `saveSyncFile` name in the column; never write over a file. Names
+  are letters, digits, `.`, `_` and `-`.
+- `fileMaxBytes` on the table (default 1 MiB) is the most that is uploaded. `saveSyncFile` rejects a bigger source
+  (pass `{ maxBytes }` if the table sets its own); a file that got in another way stays on the device, its row
+  still syncs, and `useCloudSync().fileError` says which. Nothing is resized here.
+- A file that no live row names (the row was deleted, or names another file) is removed from the cloud and from
+  the device a day later. Do not keep anything else in `sync-files/`.
+- When a file lands after its row, `revision` goes up, as it does for rows.
+- On Android the directory is not in Auto Backup (25 MB for the whole app): files come back through Drive.
+- Adding a file column is a schema change: bump `schemaVersion`. On iOS, deploy the CloudKit schema to Production
+  again before the release: record type `Row` gains `f` (Asset) and `n` (String).
+- `expo-file-system` does the file work. Every Expo app has it, as a dependency of `expo`.
+
 ## How this repo is protected
 
 - `main` cannot be force-pushed or deleted.

@@ -11,9 +11,10 @@ import {
   settleSaved,
   type Context,
 } from "./apply";
+import { createFileSync } from "./files";
 import { beginFirstSync, getMeta, setMeta } from "./install";
 import type { SQLiteDatabase } from "expo-sqlite";
-import type { Account, SyncConfig, SyncState, Transport } from "./types";
+import type { Account, FileStore, SyncConfig, SyncState, Transport } from "./types";
 
 export const PUSH_BATCH = 200;
 const PUSH_ROUNDS = 3;
@@ -22,6 +23,8 @@ export type CycleOptions = {
   /** After a quota error pushes wait for the next launch or foreground; pulls go on. */
   pushPaused?: boolean;
   now?: () => number;
+  /** The app's `sync-files/` directory. Without it, files of tables with a `fileColumn` are left alone. */
+  files?: FileStore;
   /**
    * Called once the cycle will talk to the cloud: sync is on, signed in, the account is usable. A cycle that stops
    * at a gate (off, signed out, no account, account changed, needs an app update) never calls it.
@@ -31,8 +34,10 @@ export type CycleOptions = {
 
 export type CycleResult = {
   state: SyncState;
-  /** Tables remote rows were written to. */
+  /** Tables remote rows were written to, or whose rows' files arrived. */
   applied: string[];
+  /** A file left out of the cloud for its size (`SyncStatus.fileError`). */
+  fileError?: string;
   account?: Account;
   /** The cloud asked to be retried later (`retryAfterMs` when it said how much later). */
   retry?: boolean;
@@ -104,8 +109,8 @@ async function push(ctx: Context, transport: Transport, deviceId: string): Promi
 }
 
 /**
- * One sync cycle (Android, and the memory cloud): check the account, pull every page and merge it, push the
- * dirty set. Never throws for a cloud error; the result carries the state to show. iOS runs `engineSync.ts`.
+ * One sync cycle (Android, and the memory cloud): check the account, pull every page and merge it, fetch the
+ * files the rows name, push the dirty set, send the files the cloud lacks, remove the ones no row names. Never throws for a cloud error; the result carries the state to show. iOS runs `engineSync.ts`.
  */
 export async function runCycle(
   db: SQLiteDatabase,
@@ -132,10 +137,17 @@ export async function runCycle(
     const pulled = await pull(ctx, transport);
     if (pulled) return result(pulled, account);
     await endFresh(db);
+    const now = options.now ?? Date.now;
+    const files = options.files ? createFileSync(ctx, transport.files, options.files, now) : undefined;
+    await files?.download();
     const pushed = options.pushPaused ? { state: "quotaExceeded" as const } : await push(ctx, transport, (await getMeta(db, "device_id")) ?? "");
     if (pushed) return result(pushed, account);
-    await setMeta(db, "last_synced_at", String((options.now ?? Date.now)()));
-    return result({ state: "idle" }, account);
+    const uploaded = await files?.upload();
+    const fileError = uploaded?.fileError;
+    if (uploaded?.stop) return { ...result(uploaded.stop, account), fileError };
+    await files?.cleanup();
+    await setMeta(db, "last_synced_at", String(now()));
+    return { ...result({ state: "idle" }, account), fileError };
   } catch (error) {
     return { ...result({ state: "error" }, account), error: error instanceof Error ? error.message : String(error) };
   }

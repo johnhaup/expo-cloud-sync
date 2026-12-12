@@ -1,4 +1,5 @@
 import { columnsOf, deleteMeta, getMeta, notExcluded, quote, resolveTable, setMeta } from "./install";
+import { isSyncFileName } from "./files";
 import { decide, payloadOf } from "./merge";
 export async function createContext(db, config) {
     const tables = new Map(config.tables.map((table) => [table.name, resolveTable(table)]));
@@ -152,6 +153,8 @@ export async function dirtyRecords(ctx) {
        JOIN _sync_changes c ON c.table_name = ? AND c.row_id = ${t}.${k}
        LEFT JOIN _sync_rows r ON r.table_name = ? AND r.row_id = ${t}.${k}`, table.name, table.name);
         for (const { _sync_sys: sys, ...row } of rows) {
+            // A tombstone names no file: its copy in the cloud is no longer wanted.
+            const file = table.fileColumn && !(table.tombstone && row[table.tombstone] != null) ? row[table.fileColumn] : undefined;
             records.push({
                 table: table.name,
                 id: String(row[table.key]),
@@ -159,6 +162,7 @@ export async function dirtyRecords(ctx) {
                 schemaVersion: config.schemaVersion,
                 payload: payloadOf(row),
                 ...(sys == null ? {} : { sys }),
+                ...(isSyncFileName(file) ? { file } : {}),
             });
         }
     }

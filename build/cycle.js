@@ -1,4 +1,5 @@
 import { accountGate, applying, createContext, dirtyRecords, endFresh, gate, holdForNewerSchema, mergeRecords, settleConflict, settleSaved, } from "./apply";
+import { createFileSync } from "./files";
 import { beginFirstSync, getMeta, setMeta } from "./install";
 export const PUSH_BATCH = 200;
 const PUSH_ROUNDS = 3;
@@ -74,8 +75,8 @@ async function push(ctx, transport, deviceId) {
     return undefined;
 }
 /**
- * One sync cycle (Android, and the memory cloud): check the account, pull every page and merge it, push the
- * dirty set. Never throws for a cloud error; the result carries the state to show. iOS runs `engineSync.ts`.
+ * One sync cycle (Android, and the memory cloud): check the account, pull every page and merge it, fetch the
+ * files the rows name, push the dirty set, send the files the cloud lacks, remove the ones no row names. Never throws for a cloud error; the result carries the state to show. iOS runs `engineSync.ts`.
  */
 export async function runCycle(db, config, transport, options = {}) {
     let ctx;
@@ -98,11 +99,19 @@ export async function runCycle(db, config, transport, options = {}) {
         if (pulled)
             return result(pulled, account);
         await endFresh(db);
+        const now = options.now ?? Date.now;
+        const files = options.files ? createFileSync(ctx, transport.files, options.files, now) : undefined;
+        await files?.download();
         const pushed = options.pushPaused ? { state: "quotaExceeded" } : await push(ctx, transport, (await getMeta(db, "device_id")) ?? "");
         if (pushed)
             return result(pushed, account);
-        await setMeta(db, "last_synced_at", String((options.now ?? Date.now)()));
-        return result({ state: "idle" }, account);
+        const uploaded = await files?.upload();
+        const fileError = uploaded?.fileError;
+        if (uploaded?.stop)
+            return { ...result(uploaded.stop, account), fileError };
+        await files?.cleanup();
+        await setMeta(db, "last_synced_at", String(now()));
+        return { ...result({ state: "idle" }, account), fileError };
     }
     catch (error) {
         return { ...result({ state: "error" }, account), error: error instanceof Error ? error.message : String(error) };

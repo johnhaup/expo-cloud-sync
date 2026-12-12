@@ -1,5 +1,5 @@
 import type { SQLiteDatabase } from "expo-sqlite";
-import type { CloudSync, SyncConfig, Transport } from "./types";
+import type { CloudSync, FileStore, SyncConfig, Transport } from "./types";
 /** What the sync needs from the platform; `create.ts` wires React Native's AppState, tests pass fakes. */
 export type SyncEnvironment = {
     appState?: {
@@ -11,6 +11,8 @@ export type SyncEnvironment = {
     /** A periodic cycle while active (Android has no push). */
     foregroundPollMs?: number;
     now?: () => number;
+    /** The app's `sync-files/` directory, for tables with a `fileColumn`. */
+    files?: FileStore;
 };
 /**
  * The sync for one database. Without a transport (a platform not built yet) it only reports `unavailable`.

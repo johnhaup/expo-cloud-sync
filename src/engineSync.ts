@@ -15,8 +15,9 @@ import {
   type Context,
 } from "./apply";
 import type { SyncEnvironment } from "./cloudSync";
+import { pruneLocalFiles } from "./files";
 import { beginFirstSync, deleteMeta, getMeta, setMeta } from "./install";
-import type { CloudSync, EngineEvent, SyncConfig, SyncEngine, SyncRecord, SyncState, SyncStatus } from "./types";
+import type { CloudSync, EngineEvent, EngineRecord, SyncConfig, SyncEngine, SyncRecord, SyncState, SyncStatus } from "./types";
 
 const WRITE_POLL_MS = 2_000;
 
@@ -46,6 +47,8 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
   let pushPaused = false;
   /** Rows handed to the engine and not yet reported back, with the version they were handed over at. */
   let enqueued = new Map<string, string>();
+  /** Rows that went up without their file (over the cap), by row key. A row handed over again starts clean. */
+  let fileErrors = new Map<string, string>();
   let lastPending = -1;
   let queue: Promise<unknown> = Promise.resolve();
   /** Bumped on every engine start: a native sync call from an engine since stopped reports nothing. */
@@ -68,7 +71,8 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
     const pending = await countPending(db);
     // Not idle while rows wait to go up: "Last synced" would read as if they had.
     if (state === "idle" && pending > 0) state = "syncing";
-    status = { state, pending, lastSyncedAt: lastSyncedAt ? Number(lastSyncedAt) : undefined, error };
+    const [fileError] = fileErrors.values();
+    status = { state, pending, lastSyncedAt: lastSyncedAt ? Number(lastSyncedAt) : undefined, error, fileError };
     listeners.forEach((listener) => listener(status));
   };
 
@@ -85,8 +89,16 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
     if (!running) return;
     running = false;
     enqueued = new Map();
+    fileErrors = new Map();
     await engine.stop();
   };
+
+  /** A table with a file column tells native to manage the record's asset (`EngineRecord`). */
+  const toEngine = (records: SyncRecord[]): EngineRecord[] =>
+    records.map((record) => {
+      const table = ctx?.tables.get(record.table);
+      return table?.fileColumn ? { ...record, fileMaxBytes: table.fileMaxBytes } : record;
+    });
 
   /** Starts the engine when sync may run; otherwise stops it and shows why. Returns whether it runs. */
   const boot = async () => {
@@ -103,7 +115,7 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
     if (!running) {
       ctx = await createContext(db, config);
       const pending = pushPaused ? [] : await dirtyRecords(ctx);
-      await engine.start(await getMeta(db, "cursor"), pending);
+      await engine.start(await getMeta(db, "cursor"), toEngine(pending));
       running = true;
       session++;
       enginePending = 0;
@@ -122,15 +134,21 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
     lastPending = await countPending(db);
     const records = (await dirtyRecords(ctx)).filter((record) => enqueued.get(keyOf(record)) !== versionOf(record));
     if (!records.length) return;
-    for (const record of records) enqueued.set(keyOf(record), versionOf(record));
-    await engine.enqueue(records);
+    for (const record of records) {
+      enqueued.set(keyOf(record), versionOf(record));
+      fileErrors.delete(keyOf(record));
+    }
+    await engine.enqueue(toEngine(records));
   };
 
   /** Synced only once no sync call runs, the engine has nothing left to send and every row handed over came back. */
   const settle = async () => {
     if (status.state !== "idle" && status.state !== "syncing" && status.state !== "error") return;
     if (syncsInFlight || enginePending || enqueued.size || (await countPending(db))) return emit("syncing");
-    await setMeta(db, "last_synced_at", String((env.now ?? Date.now)()));
+    const now = (env.now ?? Date.now)();
+    await setMeta(db, "last_synced_at", String(now));
+    // The cloud's copy of a file goes with its record's asset; the local one is removed here, as on Android.
+    if (ctx && env.files) await pruneLocalFiles(ctx, env.files, now);
     await emit("idle");
   };
 
@@ -187,6 +205,12 @@ export function createEngineSyncWith(db: SQLiteDatabase, config: SyncConfig, eng
         if (await boot()) await flush();
         return;
       case "error":
+        if (event.reason === "file") {
+          // The row itself went up; only its file stayed behind.
+          fileErrors.set(keyOf(event), event.message);
+          await emit(status.state, status.error);
+          return;
+        }
         if (event.reason === "quota") pushPaused = true;
         await emit(event.reason === "quota" ? "quotaExceeded" : "error", event.message);
         return;
