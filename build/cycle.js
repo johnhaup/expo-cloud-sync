@@ -92,6 +92,7 @@ export async function runCycle(db, config, transport, options = {}) {
         const blocked = await accountGate(db, account);
         if (blocked)
             return result({ state: blocked }, account);
+        options.onSyncing?.();
         ctx = await createContext(db, config);
         const pulled = await pull(ctx, transport);
         if (pulled)

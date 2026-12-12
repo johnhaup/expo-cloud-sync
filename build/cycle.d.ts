@@ -5,6 +5,11 @@ export type CycleOptions = {
     /** After a quota error pushes wait for the next launch or foreground; pulls go on. */
     pushPaused?: boolean;
     now?: () => number;
+    /**
+     * Called once the cycle will talk to the cloud: sync is on, signed in, the account is usable. A cycle that stops
+     * at a gate (off, signed out, no account, account changed, needs an app update) never calls it.
+     */
+    onSyncing?: () => void;
 };
 export type CycleResult = {
     state: SyncState;
