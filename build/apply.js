@@ -91,9 +91,28 @@ const byTableOrder = (config) => {
 const isFresh = async (db) => (await getMeta(db, "fresh")) === "1";
 /** The first download finished: from now on the newer row wins, as everywhere else. */
 export const endFresh = (db) => deleteMeta(db, "fresh");
-/** Merges fetched records (parents first) inside an `applying` transaction. */
-/** Returns how many local rows won, now dirty for the cloud. */
-export async function mergeRecords(ctx, txn, records) {
+/**
+ * iOS: the cloud's record does not carry the file the local row names, and this device holds it. The row must go
+ * up again to take the file along. A device without the file may have saved the row first (the app just gave the
+ * table a `fileColumn`), and the row then looks the same as the cloud's (expo-cloud-sync#11).
+ */
+async function owesFile(txn, table, record, held) {
+    if (!held || !table.fileColumn)
+        return false;
+    const row = await txn.getFirstAsync(`SELECT * FROM ${quote(table.name)} WHERE ${quote(table.key)} = ?`, record.id);
+    if (!row || (table.tombstone && row[table.tombstone] != null))
+        return false;
+    const name = row[table.fileColumn];
+    if (!isSyncFileName(name) || record.file === name)
+        return false;
+    const size = held.get(name);
+    return size !== undefined && size <= table.fileMaxBytes;
+}
+/**
+ * Merges fetched records (parents first) inside an `applying` transaction. Returns how many local rows must go
+ * up, now dirty for the cloud: those that won, and with `held` those whose file the cloud lacks.
+ */
+export async function mergeRecords(ctx, txn, records, held) {
     const fresh = await isFresh(txn);
     let kept = 0;
     for (const record of [...records].sort(byTableOrder(ctx.config))) {
@@ -104,7 +123,7 @@ export async function mergeRecords(ctx, txn, records) {
         if (verdict === "apply")
             await applyRecord(ctx, txn, table, record);
         // The local row won: it must reach the cloud even if it was not dirty. Otherwise it equals the cloud's.
-        if (verdict === "keep") {
+        if (verdict === "keep" || (await owesFile(txn, table, record, held))) {
             kept++;
             await markDirty(txn, table.name, record.id);
         }
@@ -125,19 +144,23 @@ export async function settleSaved(ctx, txn, saved) {
 }
 /**
  * The cloud holds a different version (CloudKit `serverRecordChanged`): `decide` against it. Returns true
- * when the local row won and must be sent again, now on top of the server's change tag.
+ * when the row must be sent again, now on top of the server's change tag: the local row won, or the server's
+ * record lacks the file this device holds (`owesFile`).
  */
-export async function settleConflict(ctx, txn, server) {
+export async function settleConflict(ctx, txn, server, held) {
     const table = ctx.tables.get(server.table);
     if (!table)
         return false;
     const verdict = decide(await localRow(txn, table, server.id), server, await isFresh(txn));
     if (verdict === "apply")
         await applyRecord(ctx, txn, table, server);
-    if (verdict !== "keep")
+    const again = verdict === "keep" || (await owesFile(txn, table, server, held));
+    if (again)
+        await markDirty(txn, server.table, server.id);
+    else
         await clean(txn, server.table, server.id);
     await storeSys(txn, server, server.sys);
-    return verdict === "keep";
+    return again;
 }
 /** The dirty rows as records, parents first. Dirty entries that cannot be pushed are dropped. */
 export async function dirtyRecords(ctx) {

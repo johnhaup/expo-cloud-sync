@@ -7,8 +7,9 @@ import { attachmentName, driveTransport } from "../drive/driveTransport";
 import { createEngineSyncWith } from "../engineSync";
 import { FILE_GRACE_MS, isSyncFileName, newSyncFileName, pruneLocalFiles } from "../files";
 import { installSyncWith } from "../install";
+import { payloadOf } from "../merge";
 import { createMemoryCloud, memoryTransport } from "../testing/memoryTransport";
-import type { CloudSync, EngineEvent, EngineRecord, SyncEngine, Transport } from "../types";
+import type { CloudSync, EngineEvent, EngineRecord, SyncEngine, SyncRecord, Transport } from "../types";
 import { createFakeDrive, type FakeDrive } from "./fakeDrive";
 import { addPhoto, dirty, fakeFileStore, FILE_CONFIG, openDevice, type Device, type FakeFileStore } from "./fixtures";
 
@@ -563,6 +564,80 @@ describe("files with CKSyncEngine", () => {
     clock.now = DAY + 1;
     await play({ type: "didSync", pending: 1 });
     expect(store.names()).toEqual(["stray.jpg"]);
+  });
+
+  /** The cloud's record of a photo, as fetched or as the server's side of a conflict; `carried` is the file on the record. */
+  const cloudPhoto = (id: string, file: string | null, updatedAt: number, sys: string, carried?: string, deletedAt: number | null = null): SyncRecord => ({
+    table: "photos",
+    id,
+    updatedAt,
+    schemaVersion: FILE_CONFIG.schemaVersion,
+    payload: payloadOf({ deleted_at: deletedAt, file, id, updated_at: updatedAt }),
+    sys,
+    ...(carried ? { file: carried } : {}),
+  });
+  const conflict = (server: SyncRecord) => ({ table: server.table, id: server.id, result: "conflict" as const, server });
+
+  test("a row goes up again with its file when a device without the file saved it first (expo-cloud-sync#11)", async () => {
+    const { device, handed, store, sync, play } = await start();
+    for (const id of ["fetched", "conflict", "newer"]) {
+      store.put(`${id}.jpg`);
+      await addPhoto(device.db, id, `${id}.jpg`, 10);
+    }
+    await sync.syncNow();
+    await play({ type: "sent", results: [saved("fetched", 10)] });
+    handed.length = 0;
+
+    // The other device's save, the same row without the file, is fetched before this device sends its own.
+    await play({ type: "fetched", records: [cloudPhoto("fetched", "fetched.jpg", 10, "srv-fetched")] });
+    // It lands first and this device's save is refused, with the same stamp or with a newer one.
+    await play({
+      type: "sent",
+      results: [conflict(cloudPhoto("conflict", "conflict.jpg", 10, "srv-conflict")), conflict(cloudPhoto("newer", "newer.jpg", 20, "srv-newer"))],
+    });
+
+    expect(await dirty(device.db)).toEqual(["photos/conflict", "photos/fetched", "photos/newer"]);
+    expect(handed.map(({ id, file, sys, updatedAt }) => ({ id, file, sys, updatedAt }))).toEqual([
+      { id: "fetched", file: "fetched.jpg", sys: "srv-fetched", updatedAt: 10 },
+      { id: "conflict", file: "conflict.jpg", sys: "srv-conflict", updatedAt: 10 },
+      { id: "newer", file: "newer.jpg", sys: "srv-newer", updatedAt: 20 },
+    ]);
+
+    // Saved with the file: done.
+    await play({ type: "sent", results: [saved("fetched", 10), saved("conflict", 10), saved("newer", 20)] }, { type: "didSync", pending: 0 });
+    expect(await dirty(device.db)).toEqual([]);
+    expect(sync.getStatus().state).toBe("idle");
+  });
+
+  test("a row is not sent again when the cloud has its file, or this device cannot give it", async () => {
+    const { device, handed, store, sync, play } = await start();
+    store.put("carried.jpg");
+    store.put("big.jpg", "x".repeat(101));
+    store.put("gone.jpg");
+    await addPhoto(device.db, "carried", "carried.jpg", 10);
+    await addPhoto(device.db, "absent", "absent.jpg", 10);
+    await addPhoto(device.db, "big", "big.jpg", 10);
+    await addPhoto(device.db, "gone", "gone.jpg", 10);
+    await addPhoto(device.db, "none", null, 10);
+    await device.db.runAsync("UPDATE photos SET deleted_at = 20, updated_at = 20 WHERE id = 'gone'");
+    await sync.syncNow();
+    const ids = ["carried", "absent", "big", "gone", "none"];
+    await play({ type: "sent", results: ids.map((id) => saved(id, id === "gone" ? 20 : 10)) });
+    handed.length = 0;
+
+    await play({
+      type: "fetched",
+      records: [
+        cloudPhoto("carried", "carried.jpg", 10, "srv-1", "carried.jpg"),
+        // The file is not on this device, is over the cap, belongs to a deleted row, or there is none.
+        cloudPhoto("absent", "absent.jpg", 10, "srv-2"),
+        cloudPhoto("big", "big.jpg", 10, "srv-3"),
+        cloudPhoto("gone", "gone.jpg", 20, "srv-4", undefined, 20),
+        cloudPhoto("none", null, 10, "srv-5"),
+      ],
+    });
+    expect(handed).toEqual([]);
+    expect(await dirty(device.db)).toEqual([]);
   });
 
   test("delete synced copy deletes the zone, which holds the assets, and keeps local files", async () => {

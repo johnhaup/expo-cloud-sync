@@ -30,9 +30,13 @@ export declare const BUSY_TIMEOUT_MS = 5000;
 export declare function applying(db: SQLiteDatabase, task: (txn: SQLiteDatabase) => Promise<void>): Promise<void>;
 /** The first download finished: from now on the newer row wins, as everywhere else. */
 export declare const endFresh: (db: SQLiteDatabase) => Promise<import("expo-sqlite").SQLiteRunResult>;
-/** Merges fetched records (parents first) inside an `applying` transaction. */
-/** Returns how many local rows won, now dirty for the cloud. */
-export declare function mergeRecords(ctx: Context, txn: SQLiteDatabase, records: SyncRecord[]): Promise<number>;
+/** The files on this device, name to size. Passed only where a file travels on its row's record (iOS). */
+export type HeldFiles = Map<string, number>;
+/**
+ * Merges fetched records (parents first) inside an `applying` transaction. Returns how many local rows must go
+ * up, now dirty for the cloud: those that won, and with `held` those whose file the cloud lacks.
+ */
+export declare function mergeRecords(ctx: Context, txn: SQLiteDatabase, records: SyncRecord[], held?: HeldFiles): Promise<number>;
 /** A save went through: keep its change tag; the row stops being dirty unless it was edited again while in flight. */
 export declare function settleSaved(ctx: Context, txn: SQLiteDatabase, saved: {
     table: string;
@@ -42,9 +46,10 @@ export declare function settleSaved(ctx: Context, txn: SQLiteDatabase, saved: {
 }): Promise<void>;
 /**
  * The cloud holds a different version (CloudKit `serverRecordChanged`): `decide` against it. Returns true
- * when the local row won and must be sent again, now on top of the server's change tag.
+ * when the row must be sent again, now on top of the server's change tag: the local row won, or the server's
+ * record lacks the file this device holds (`owesFile`).
  */
-export declare function settleConflict(ctx: Context, txn: SQLiteDatabase, server: SyncRecord): Promise<boolean>;
+export declare function settleConflict(ctx: Context, txn: SQLiteDatabase, server: SyncRecord, held?: HeldFiles): Promise<boolean>;
 /** The dirty rows as records, parents first. Dirty entries that cannot be pushed are dropped. */
 export declare function dirtyRecords(ctx: Context): Promise<SyncRecord[]>;
 export declare const countPending: (db: SQLiteDatabase) => Promise<number>;
