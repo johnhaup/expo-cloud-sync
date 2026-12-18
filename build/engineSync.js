@@ -74,6 +74,20 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
         const table = ctx?.tables.get(record.table);
         return table?.fileColumn ? { ...record, fileMaxBytes: table.fileMaxBytes } : record;
     });
+    /**
+     * The files on this device, when one of `records` belongs to a table with a file column: a row whose file the
+     * cloud's record lacks goes up again (`owesFile`). Native stored a record's file before the record got here.
+     */
+    const heldFiles = async (records) => {
+        if (!env.files || !records.some((record) => ctx?.tables.get(record.table)?.fileColumn))
+            return undefined;
+        try {
+            return new Map((await env.files.list()).map((file) => [file.name, file.size]));
+        }
+        catch {
+            return undefined;
+        }
+    };
     /** Starts the engine when sync may run; otherwise stops it and shows why. Returns whether it runs. */
     const boot = async () => {
         // An account that cannot be read (no CloudKit entitlement or container in this build, CloudKit refusing the
@@ -144,9 +158,10 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
                     await emit("needsAppUpdate");
                     return;
                 }
-                // Only a local row that won makes a new dirty row; other writes are picked up by `lookForWrites`.
+                // Only a local row that must go up makes a new dirty row; other writes are picked up by `lookForWrites`.
                 let kept = 0;
-                await applying(db, async (txn) => void (kept = await mergeRecords(context, txn, event.records)));
+                const held = await heldFiles(event.records);
+                await applying(db, async (txn) => void (kept = await mergeRecords(context, txn, event.records, held)));
                 notifyApplied();
                 if (kept)
                     await flush();
@@ -157,12 +172,13 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
                 // Forgotten before the transaction: if it fails, the next flush hands these rows over again.
                 for (const result of event.results)
                     enqueued.delete(keyOf(result));
+                const held = await heldFiles(event.results.flatMap((result) => (result.result === "conflict" ? [result.server] : [])));
                 await applying(db, async (txn) => {
                     for (const result of event.results) {
                         if (result.result === "saved")
                             await settleSaved(context, txn, result);
                         else if (result.result === "conflict")
-                            await settleConflict(context, txn, result.server);
+                            await settleConflict(context, txn, result.server, held);
                         else if (result.reason === "quota")
                             stop = { state: "quotaExceeded" };
                         else
