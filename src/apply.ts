@@ -97,9 +97,12 @@ async function applyRecord(ctx: Context, txn: SQLiteDatabase, table: Table, reco
   ctx.applied.add(table.name);
 }
 
+const knownFromCloud = async (txn: SQLiteDatabase, table: string, id: string) =>
+  !!(await txn.getFirstAsync("SELECT 1 FROM _sync_rows WHERE table_name = ? AND row_id = ?", table, id));
+
 const storeSys = (txn: SQLiteDatabase, record: { table: string; id: string }, sys: string | undefined) =>
   sys === undefined
-    ? Promise.resolve()
+    ? txn.runAsync("INSERT OR IGNORE INTO _sync_rows (table_name, row_id, sys) VALUES (?, ?, NULL)", record.table, record.id)
     : txn.runAsync(
         `INSERT INTO _sync_rows (table_name, row_id, sys) VALUES (?, ?, ?)
          ON CONFLICT (table_name, row_id) DO UPDATE SET sys = excluded.sys`,
@@ -119,7 +122,7 @@ const byTableOrder = (config: SyncConfig) => {
   return (a: SyncRecord, b: SyncRecord) => (order.get(a.table) ?? 0) - (order.get(b.table) ?? 0);
 };
 
-/** A new install whose first download has not finished: the cloud's rows win (`decide`). */
+/** During the first download only the first cloud copy of each row overrides local defaults. */
 const isFresh = async (db: SQLiteDatabase) => (await getMeta(db, "fresh")) === "1";
 
 /** The first download finished: from now on the newer row wins, as everywhere else. */
@@ -153,7 +156,7 @@ export async function mergeRecords(ctx: Context, txn: SQLiteDatabase, records: S
   for (const record of [...records].sort(byTableOrder(ctx.config))) {
     const table = ctx.tables.get(record.table);
     if (!table || table.excludeKeys.includes(record.id)) continue;
-    const verdict = decide(await localRow(txn, table, record.id), record, fresh);
+    const verdict = decide(await localRow(txn, table, record.id), record, fresh && !(await knownFromCloud(txn, table.name, record.id)));
     if (verdict === "apply") await applyRecord(ctx, txn, table, record);
     // The local row won: it must reach the cloud even if it was not dirty. Otherwise it equals the cloud's.
     if (verdict === "keep" || (await owesFile(txn, table, record, held))) {
@@ -188,7 +191,7 @@ export async function settleSaved(ctx: Context, txn: SQLiteDatabase, saved: { ta
 export async function settleConflict(ctx: Context, txn: SQLiteDatabase, server: SyncRecord, held?: HeldFiles) {
   const table = ctx.tables.get(server.table);
   if (!table) return false;
-  const verdict = decide(await localRow(txn, table, server.id), server, await isFresh(txn));
+  const verdict = decide(await localRow(txn, table, server.id), server, (await isFresh(txn)) && !(await knownFromCloud(txn, table.name, server.id)));
   if (verdict === "apply") await applyRecord(ctx, txn, table, server);
   const again = verdict === "keep" || (await owesFile(txn, table, server, held));
   if (again) await markDirty(txn, server.table, server.id);
