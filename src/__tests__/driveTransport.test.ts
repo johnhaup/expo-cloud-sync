@@ -50,6 +50,30 @@ async function twoDevices() {
 }
 
 describe("drive transport", () => {
+  test("a fresh install takes the newest copy of a row from several installs' files", async () => {
+    const drive = createFakeDrive();
+    const freshDevice = async (id: string) => ({
+      ...(await openDevice(id, CONFIG, { fresh: true })),
+      transport: transportFor(drive, id),
+    });
+    // File names put the oldest copy last.
+    const first = await freshDevice("z-first");
+    await addFolder(first.db, "f1", "inbox", 1);
+    await addNote(first.db, "n1", "old", 10);
+    await sync(first);
+    const second = await freshDevice("a-second");
+    await sync(second);
+    await second.db.runAsync("UPDATE folders SET name = ?, updated_at = 20 WHERE id = ?", "edited", "f1");
+    await editNote(second.db, "n1", "new", 20);
+    await sync(second);
+
+    const third = await freshDevice("m-third");
+    await settle(third);
+    expect(await notes(third)).toEqual(["n1:new"]);
+    await sync(third);
+    expect(await notes(third)).toEqual(["n1:new"]);
+  });
+
   test("two devices converge, and each writes only its own two files", async () => {
     const { drive, a, b } = await twoDevices();
     await addNote(a.db, "n1", "from A", 10);

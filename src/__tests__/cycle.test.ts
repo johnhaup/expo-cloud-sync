@@ -447,6 +447,30 @@ const cloudSetting = (cloud: MemoryCloud, key: string) =>
   cloud.records().find((record) => record.table === "settings" && record.id === key)?.payload;
 
 describe("a new install (HAU-792)", () => {
+  test("an edit between first download pages beats an older copy of the same setting", async () => {
+    const cloud = createMemoryCloud();
+    cloud.pageSize = 1;
+    const a = await openDevice("device-a");
+    await putSetting(a, "plates", "kg", 10);
+    await putSetting(a, "units", "metric", 11);
+    await sync(a, cloud);
+    const b = await openDevice("device-b", CONFIG, { fresh: true });
+    const transport = memoryTransport(cloud);
+    const pull = transport.pull;
+    let edited = false;
+    transport.pull = async (cursor) => {
+      if (!edited && (await setting(b, "plates")) === "kg") {
+        edited = true;
+        await putSetting(b, "plates", "lbs", 20);
+        cloud.put(cloud.records().find((row) => row.id === "plates")!);
+      }
+      return pull(cursor);
+    };
+    await runCycle(b.db, CONFIG, transport);
+    expect(edited).toBe(true);
+    expect(await setting(b, "plates")).toBe("lbs");
+  });
+
   test("a setting written before the first download does not replace the cloud copy", async () => {
     const cloud = createMemoryCloud();
     const a = await openDevice("device-a");
