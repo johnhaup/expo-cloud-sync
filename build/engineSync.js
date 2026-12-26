@@ -30,7 +30,7 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
     let fileErrors = new Map();
     let lastPending = -1;
     let queue = Promise.resolve();
-    /** Bumped on every engine start: a native sync call from an engine since stopped reports nothing. */
+    /** Queued events and native calls from an engine since stopped cannot affect a new session. */
     let session = 0;
     /** Native sync calls not yet returned. Not synced while one runs: its fetch may still bring records. */
     let syncsInFlight = 0;
@@ -102,9 +102,12 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
         if (!running) {
             ctx = await createContext(db, config);
             const pending = pushPaused ? [] : await dirtyRecords(ctx);
-            await engine.start(await getMeta(db, "cursor"), toEngine(pending));
-            running = true;
+            const cursor = await getMeta(db, "cursor");
+            // Events can arrive before start resolves.
             session++;
+            await engine.start(cursor, toEngine(pending));
+            running = true;
+            syncsInFlight = 0;
             enginePending = 0;
             enqueued = new Map(pending.map((record) => [keyOf(record), versionOf(record)]));
             lastPending = await countPending(db);
@@ -142,6 +145,14 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
             await pruneLocalFiles(ctx, env.files, now);
         await emit("idle");
     };
+    const needsUpdate = async (context, records) => {
+        if (!(await holdForNewerSchema(context, records)))
+            return false;
+        // Drop the engine before its next state is persisted or an older payload is sent on a newer change tag.
+        await stopEngine();
+        await emit("needsAppUpdate");
+        return true;
+    };
     const handle = async (event) => {
         if (!running || !ctx)
             return;
@@ -151,13 +162,8 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
                 await setMeta(db, "cursor", event.state);
                 return;
             case "fetched":
-                if (await holdForNewerSchema(context, event.records)) {
-                    // The engine already moved past these records in memory; dropping it before its next state is
-                    // persisted makes the next start (after the app update) fetch them again.
-                    await stopEngine();
-                    await emit("needsAppUpdate");
+                if (await needsUpdate(context, event.records))
                     return;
-                }
                 // Only a local row that must go up makes a new dirty row; other writes are picked up by `lookForWrites`.
                 let kept = 0;
                 const held = await heldFiles(event.records);
@@ -168,11 +174,14 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
                 await emit(status.state, status.error);
                 return;
             case "sent": {
+                const conflicts = event.results.flatMap((result) => (result.result === "conflict" ? [result.server] : []));
+                if (await needsUpdate(context, conflicts))
+                    return;
                 let stop;
                 // Forgotten before the transaction: if it fails, the next flush hands these rows over again.
                 for (const result of event.results)
                     enqueued.delete(keyOf(result));
-                const held = await heldFiles(event.results.flatMap((result) => (result.result === "conflict" ? [result.server] : [])));
+                const held = await heldFiles(conflicts);
                 await applying(db, async (txn) => {
                     for (const result of event.results) {
                         if (result.result === "saved")
@@ -229,6 +238,21 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
                 return;
         }
     };
+    const receive = (event) => {
+        const mine = session;
+        void serial(async () => {
+            if (session !== mine)
+                return;
+            try {
+                await handle(event);
+            }
+            catch (error) {
+                // Stop inside the queue: the next stateUpdate may already point past a rolled-back fetch.
+                await stopEngine();
+                await fail(error);
+            }
+        });
+    };
     const syncNow = async () => {
         try {
             let mine = 0;
@@ -250,10 +274,10 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
             }
             // Queued behind the events the sync produced.
             await serial(async () => {
-                syncsInFlight--;
                 // Stopped meanwhile (sync off, sign out, another account): the call was cancelled, not failed.
                 if (!running || session !== mine)
                     return;
+                syncsInFlight--;
                 if (failed)
                     await fail(failed.error);
                 else
@@ -281,7 +305,7 @@ export function createEngineSyncWith(db, config, engine, env = {}) {
     const sync = {
         start() {
             sync.stop();
-            unsubscribers.push(engine.addListener((event) => void serial(() => handle(event)).catch(fail)));
+            unsubscribers.push(engine.addListener(receive));
             const appState = env.appState;
             if (appState) {
                 unsubscribers.push(appState.listen((state) => {

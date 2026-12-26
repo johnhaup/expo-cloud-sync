@@ -314,6 +314,90 @@ describe("CKSyncEngine driver", () => {
     expect(fake.starts).toHaveLength(starts);
   });
 
+  test("a newer schema in a conflict holds the whole batch before an old app can overwrite the server", async () => {
+    const { device, fake, sync } = await setup();
+    await addNote(device.db, "n1", "local", 40);
+    await play(sync, { type: "stateUpdate", state: "before" });
+    fake.handed.length = 0;
+    const server = { ...remoteNote("n1", "server", 30), schemaVersion: CONFIG.schemaVersion + 1 };
+    await play(
+      sync,
+      { type: "sent", results: [saved("folders", "f1", 1), { table: "notes", id: "n1", result: "conflict", server }] },
+      { type: "stateUpdate", state: "after" },
+    );
+    expect(fake.handed).toEqual([]);
+    expect(fake.running).toBe(false);
+    expect(sync.getStatus().state).toBe("needsAppUpdate");
+    expect(await getMeta(device.db, "cursor")).toBe("before");
+    expect(await dirty(device.db)).toEqual(["folders/f1", "notes/n1"]);
+    expect(await sysOf(device, "n1")).toBeUndefined();
+  });
+
+  test("a rolled-back fetch stops before the next cursor and replays from the last good state", async () => {
+    const { device, fake, sync, remote } = await setup();
+    await play(sync, { type: "stateUpdate", state: "before" });
+    device.file.exec("CREATE TRIGGER refuse BEFORE INSERT ON notes WHEN NEW.id = 'n2' BEGIN SELECT RAISE(ABORT, 'write failed'); END");
+    fake.engine.sync = async () => {
+      fake.emit({ type: "fetched", records: [remoteNote("n1", "one", 10), remoteNote("n2", "two", 20)] });
+      fake.emit({ type: "stateUpdate", state: "after" });
+      fake.emit({ type: "sent", results: [saved("folders", "f1", 1)] });
+      fake.emit({ type: "didSync", fetched: true, pending: 0 });
+    };
+    await sync.syncNow();
+    expect(await getMeta(device.db, "cursor")).toBe("before");
+    expect(await getMeta(device.db, "last_synced_at")).toBeNull();
+    expect(sync.getStatus()).toMatchObject({ state: "error", pending: 1 });
+    expect(await note(device.db, "n1")).toBeNull();
+    expect(remote).toEqual([]);
+
+    device.file.exec("DROP TRIGGER refuse");
+    await sync.syncNow();
+    expect(fake.starts.at(-1)?.state).toBe("before");
+    expect((await note(device.db, "n2"))?.body).toBe("two");
+    expect(remote).toEqual([["notes"]]);
+    expect(await getMeta(device.db, "cursor")).toBe("after");
+    expect(sync.getStatus()).toMatchObject({ state: "idle", pending: 0 });
+  });
+
+  test("a retry queued before old events ignores them but handles events emitted during start", async () => {
+    const { device, fake, sync } = await setup();
+    await play(sync, { type: "stateUpdate", state: "before" });
+    const start = fake.engine.start;
+    fake.engine.start = async (state, pending) => {
+      await start(state, pending);
+      fake.emit({ type: "fetched", records: [remoteNote("new", "replayed", 20)] });
+    };
+    fake.emit({ type: "fetched", records: [{ ...remoteNote("bad", "bad", 10), payload: "{" }] });
+    const retry = sync.syncNow();
+    fake.emit({ type: "stateUpdate", state: "stale" });
+    fake.emit({ type: "fetched", records: [remoteNote("old", "stale", 10)] });
+    await retry;
+    expect(await getMeta(device.db, "cursor")).toBe("before");
+    expect(await note(device.db, "old")).toBeNull();
+    expect((await note(device.db, "new"))?.body).toBe("replayed");
+  });
+
+  test("an old native call still unwinding cannot keep its replacement syncing", async () => {
+    const { fake, sync } = await setup();
+    const entered = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const nativeSync = fake.engine.sync;
+    fake.engine.sync = () => {
+      fake.engine.sync = nativeSync;
+      entered.resolve();
+      return held.promise;
+    };
+    const old = sync.syncNow();
+    await entered.promise;
+    fake.emit({ type: "fetched", records: [{ ...remoteNote("bad", "bad", 10), payload: "{" }] });
+    await sync.syncNow();
+    await play(sync, { type: "sent", results: [saved("folders", "f1", 1)] });
+    expect(sync.getStatus().state).toBe("idle");
+    held.resolve();
+    await old;
+    expect((await sync.syncNow()).state).toBe("idle");
+  });
+
   test("the engine's will/did events drive syncing and idle", async () => {
     const { device, sync } = await setup();
     const states: string[] = [];
