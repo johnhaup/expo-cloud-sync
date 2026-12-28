@@ -77,8 +77,9 @@ async function applyRecord(ctx, txn, table, record) {
      ON CONFLICT (${quote(table.key)}) DO ${update.length ? `UPDATE SET ${update.map((name) => `${quote(name)} = excluded.${quote(name)}`).join(", ")}` : "NOTHING"}`, names.map((name) => row[name]));
     ctx.applied.add(table.name);
 }
+const knownFromCloud = async (txn, table, id) => !!(await txn.getFirstAsync("SELECT 1 FROM _sync_rows WHERE table_name = ? AND row_id = ?", table, id));
 const storeSys = (txn, record, sys) => sys === undefined
-    ? Promise.resolve()
+    ? txn.runAsync("INSERT OR IGNORE INTO _sync_rows (table_name, row_id, sys) VALUES (?, ?, NULL)", record.table, record.id)
     : txn.runAsync(`INSERT INTO _sync_rows (table_name, row_id, sys) VALUES (?, ?, ?)
          ON CONFLICT (table_name, row_id) DO UPDATE SET sys = excluded.sys`, record.table, record.id, sys);
 const markDirty = (txn, table, id) => txn.runAsync("INSERT OR REPLACE INTO _sync_changes (table_name, row_id) VALUES (?, ?)", table, id);
@@ -87,7 +88,7 @@ const byTableOrder = (config) => {
     const order = new Map(config.tables.map((table, index) => [table.name, index]));
     return (a, b) => (order.get(a.table) ?? 0) - (order.get(b.table) ?? 0);
 };
-/** A new install whose first download has not finished: the cloud's rows win (`decide`). */
+/** During the first download only the first cloud copy of each row overrides local defaults. */
 const isFresh = async (db) => (await getMeta(db, "fresh")) === "1";
 /** The first download finished: from now on the newer row wins, as everywhere else. */
 export const endFresh = (db) => deleteMeta(db, "fresh");
@@ -119,7 +120,7 @@ export async function mergeRecords(ctx, txn, records, held) {
         const table = ctx.tables.get(record.table);
         if (!table || table.excludeKeys.includes(record.id))
             continue;
-        const verdict = decide(await localRow(txn, table, record.id), record, fresh);
+        const verdict = decide(await localRow(txn, table, record.id), record, fresh && !(await knownFromCloud(txn, table.name, record.id)));
         if (verdict === "apply")
             await applyRecord(ctx, txn, table, record);
         // The local row won: it must reach the cloud even if it was not dirty. Otherwise it equals the cloud's.
@@ -151,7 +152,7 @@ export async function settleConflict(ctx, txn, server, held) {
     const table = ctx.tables.get(server.table);
     if (!table)
         return false;
-    const verdict = decide(await localRow(txn, table, server.id), server, await isFresh(txn));
+    const verdict = decide(await localRow(txn, table, server.id), server, (await isFresh(txn)) && !(await knownFromCloud(txn, table.name, server.id)));
     if (verdict === "apply")
         await applyRecord(ctx, txn, table, server);
     const again = verdict === "keep" || (await owesFile(txn, table, server, held));

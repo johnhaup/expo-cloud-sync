@@ -14,8 +14,8 @@ export function payloadOf(row: Row): string {
  * - No local row: apply.
  * - The newer stamp wins. "keep" means the local row must be pushed (the caller keeps it dirty).
  * - Equal stamps: equal payloads are the same; otherwise the greater payload string wins, so both sides pick the same one.
- * - `fresh` (a new install before its first download finished): the remote record always wins. Otherwise a
- *   setting changed in the first seconds after a reinstall would push the install's defaults over the cloud copy.
+ * - `fresh`: the first cloud copy overrides settings written locally during installation.
+ *   Subsequent cloud copies compete by timestamp even before the first download finishes.
  */
 export function decide(
   local: { updatedAt: number; payload: string } | undefined,
